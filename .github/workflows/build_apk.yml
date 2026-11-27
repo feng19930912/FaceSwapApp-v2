@@ -10,12 +10,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Auto Unzip Project Archive
+      - name: Auto Unzip and Fix Structure
         run: |
+          echo "=== 检查根目录文件 ==="
+          ls -la
+          
           if [ -f "LocalFaceSwap_Android_Project.zip" ]; then
-            unzip -o LocalFaceSwap_Android_Project.zip -d project_src
-            cp -rn project_src/* . || true
+            echo "正在解压项目压缩包..."
+            unzip -o LocalFaceSwap_Android_Project.zip -d extracted_src
+            
+            # 自动适配：防止压缩包内多了一层同名文件夹
+            if [ -d "extracted_src/LocalFaceSwap_Project" ]; then
+              cp -r extracted_src/LocalFaceSwap_Project/* .
+            else
+              cp -r extracted_src/* .
+            fi
           fi
+          
+          echo "=== 解压后的目录结构 ==="
+          ls -la
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -32,14 +45,22 @@ jobs:
           curl -L -o app/src/main/assets/det_10g.onnx https://huggingface.co/datasets/Gourieff/ReActor/resolve/main/models/detection/det_10g.onnx
           curl -L -o app/src/main/assets/inswapper_128.onnx https://huggingface.co/datasets/Gourieff/ReActor/resolve/main/models/inswapper_128.onnx
 
-      - name: Build Debug APK
+      - name: Fix Gradle Wrapper Permission and Build
         run: |
-          chmod +x gradlew || true
-          gradle wrapper
-          ./gradlew assembleDebug
+          # 强制赋予 gradlew 执行权限，防止权限拒绝错误
+          if [ -f "gradlew" ]; then
+            chmod +x gradlew
+            ./gradlew assembleDebug
+          else
+            echo "未找到 gradlew，正在重新生成..."
+            gradle wrapper
+            chmod +x gradlew
+            ./gradlew assembleDebug
+          fi
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: FaceSwap-App-APK
           path: app/build/outputs/apk/debug/app-debug.apk
+
