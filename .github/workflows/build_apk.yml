@@ -19,6 +19,8 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -68,4 +70,10 @@ jobs:
           name: FaceSwap-APK-${{ env.SWAP_MODEL }}
           path: app/build/outputs/apk/debug/app-debug.apk
 
-
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: FaceSwap 构建 #${{ github.run_number }}（${{ env.SWAP_MODEL }}）
+          files: app/build/outputs/apk/debug/app-debug.apk
+          prerelease: true
