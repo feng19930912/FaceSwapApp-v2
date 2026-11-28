@@ -3,6 +3,18 @@ on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      swap_model:
+        description: 换脸模型版本
+        type: choice
+        default: hyperswap_1a_256
+        options:
+          - hyperswap_1a_256
+          - hyperswap_1b_256
+          - hyperswap_1c_256
+
+env:
+  SWAP_MODEL: ${{ github.event.inputs.swap_model || 'hyperswap_1a_256' }}
 
 jobs:
   build:
@@ -38,12 +50,14 @@ jobs:
         with:
           gradle-version: '8.5'
 
+      - name: Cache models
+        uses: actions/cache@v4
+        with:
+          path: .model_cache
+          key: models-${{ env.SWAP_MODEL }}-v1
+
       - name: Download Models
-        run: |
-          mkdir -p app/src/main/assets
-          curl -fL --retry 3 -o app/src/main/assets/det_10g.onnx https://huggingface.co/maze/faceX/resolve/main/det_10g.onnx
-          curl -fL --retry 3 -o app/src/main/assets/inswapper_128.onnx https://huggingface.co/ezioruan/inswapper_128.onnx/resolve/main/inswapper_128.onnx
-          ls -la app/src/main/assets
+        run: bash scripts/prepare_models.sh
 
       - name: Build APK
         run: gradle assembleDebug --no-daemon
@@ -51,7 +65,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: FaceSwap-App-APK
+          name: FaceSwap-APK-${{ env.SWAP_MODEL }}
           path: app/build/outputs/apk/debug/app-debug.apk
 
 
