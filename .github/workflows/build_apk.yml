@@ -12,22 +12,14 @@ jobs:
 
       - name: Auto Unzip Project Archive
         run: |
-          echo "=== 检查根目录文件 ==="
-          ls -la
-          
           if [ -f "LocalFaceSwap_Android_Project.zip" ]; then
-            echo "正在解压项目压缩包..."
             unzip -o LocalFaceSwap_Android_Project.zip -d extracted_src
-            
-            # 自动适配：防止压缩包内多了一层同名文件夹
             if [ -d "extracted_src/LocalFaceSwap_Project" ]; then
               cp -r extracted_src/LocalFaceSwap_Project/* .
             else
               cp -r extracted_src/* .
             fi
           fi
-          
-          echo "=== 解压后的目录结构 ==="
           ls -la
 
       - name: Set up JDK 17
@@ -36,23 +28,25 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Accept Android SDK licenses
+        run: |
+          SDKM=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -1)
+          yes | "$SDKM" --licenses > /dev/null || true
 
-      - name: Download Lightweight FaceSwap Models
+      - name: Setup Gradle 8.5
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.5'
+
+      - name: Download Models
         run: |
           mkdir -p app/src/main/assets
-          curl -L -o app/src/main/assets/det_10g.onnx https://huggingface.co/datasets/Gourieff/ReActor/resolve/main/models/detection/det_10g.onnx
-          curl -L -o app/src/main/assets/inswapper_128.onnx https://huggingface.co/datasets/Gourieff/ReActor/resolve/main/models/inswapper_128.onnx
+          curl -fL --retry 3 -o app/src/main/assets/det_10g.onnx https://huggingface.co/maze/faceX/resolve/main/det_10g.onnx
+          curl -fL --retry 3 -o app/src/main/assets/inswapper_128.onnx https://huggingface.co/ezioruan/inswapper_128.onnx/resolve/main/inswapper_128.onnx
+          ls -la app/src/main/assets
 
-      - name: Generate Gradle Wrapper and Build APK
-        run: |
-          # 动态在云端生成 Gradle 编译脚手架，彻底解决 gradlew 缺失问题
-          gradle wrapper --gradle-version 8.5
-          chmod +x gradlew
-          
-          echo "开始编译 APK..."
-          ./gradlew assembleDebug
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
