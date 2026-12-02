@@ -2,12 +2,16 @@ name: Build APK
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [main, master]
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
     steps:
       - uses: actions/checkout@v4
 
@@ -15,28 +19,55 @@ jobs:
         uses: actions/setup-java@v4
         with:
           java-version: "17"
-          distribution: temurin
+          distribution: "temurin"
 
-      # packages 里不要写 tools（该包已从 Android SDK 移除）
-      - name: Setup Android SDK
+      - name: Set up Android SDK
         uses: android-actions/setup-android@v3
-        with:
-          packages: platform-tools platforms;android-34 build-tools;34.0.0
+
+      - name: Accept Android SDK licenses
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
 
       - name: Setup Gradle 8.5
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.5"
 
-      - name: Prepare models (no-op)
+      - name: Extract Android project
+        shell: bash
+        run: |
+          set -e
+
+          rm -rf extracted_src
+          unzip -o LocalFaceSwap_Android_Project.zip -d extracted_src
+
+          PROJECT_DIR="$(
+            find extracted_src -type f \
+              \( -name "settings.gradle" -o -name "settings.gradle.kts" \) \
+              -printf "%h\n" | head -n 1
+          )"
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "未找到 Android Gradle 项目根目录"
+            find extracted_src -maxdepth 4 -type f | sort
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "项目目录：$PROJECT_DIR"
+
+      - name: Prepare models
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
         run: |
           if [ -f scripts/prepare_models.sh ]; then
             bash scripts/prepare_models.sh
           else
-            echo "no prepare_models.sh, skip"
+            echo "未找到 prepare_models.sh，跳过模型准备"
           fi
 
       - name: Build debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
         env:
           ANDROID_HOME: ${{ env.ANDROID_HOME }}
         run: gradle assembleDebug --no-daemon --stacktrace
@@ -45,6 +76,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: FaceSwap-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+
 
