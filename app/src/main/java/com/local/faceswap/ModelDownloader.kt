@@ -6,9 +6,9 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 object ModelDownloader {
-    // 文件大小阈值，防止下到一半断开导致模型损坏闪退
     data class ModelInfo(val name: String, val url: String, val minSize: Long)
 
+    // 严格校验大小，低于这个大小绝对不交给模型去加载
     val MODELS = listOf(
         ModelInfo("det_10g.onnx", "https://huggingface.co/CountFloyd/deepfake/resolve/main/det_10g.onnx", 15L * 1024 * 1024),
         ModelInfo("w600k_r50.onnx", "https://huggingface.co/CountFloyd/deepfake/resolve/main/w600k_r50.onnx", 160L * 1024 * 1024),
@@ -28,10 +28,9 @@ object ModelDownloader {
             val file = File(dir, info.name)
             if (file.exists() && file.length() >= info.minSize) continue
             
-            // 如果文件存在但太小，说明下坏了，删掉重下
-            if (file.exists()) file.delete()
+            if (file.exists()) file.delete() // 有残缺的先删掉
 
-            onProgress("正在下载 ${info.name} ... (如果不小心断了，下次点下载会重新下载此文件)")
+            onProgress("正在下载 ${info.name} ... (如果中断，下次重下)")
             val conn = URL(info.url).openConnection() as HttpURLConnection
             conn.connectTimeout = 15000
             conn.readTimeout = 15000
@@ -44,11 +43,10 @@ object ModelDownloader {
                     }
                 }
             } catch (e: Exception) {
-                file.delete() // 断了就直接删，免得成毒药
-                throw Exception("下载 ${info.name} 失败，请重试")
+                file.delete() 
+                throw Exception("下载 ${info.name} 失败，请检查网络后重试")
             }
             
-            // 下载完再次校验
             if (file.length() < info.minSize) {
                 file.delete()
                 throw Exception("${info.name} 文件不完整，可能网络中断，请重试")
