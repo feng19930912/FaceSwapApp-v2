@@ -3,13 +3,40 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
-    android:padding="24dp"
-    android:gravity="center">
+    android:padding="24dp">
+
+    <Button
+        android:id="@+id/btnDownload"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="1. 下载模型（约 700MB）" />
+
+    <Button
+        android:id="@+id/btnSelectFace"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="2. 选人脸照片" />
+
+    <Button
+        android:id="@+id/btnSelectVideo"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="3. 选目标视频" />
+
+    <Button
+        android:id="@+id/btnStart"
+        android:layout_width="match_parent"
+        android:layout_height="60dp"
+        android:layout_marginTop="20dp"
+        android:text="4. 开始换脸"
+        android:enabled="false"/>
 
     <TextView
         android:id="@+id/tvStatus"
-        android:layout_width="wrap_content"
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:textSize="18sp"
-        android:text="骨架已跑通" />
+        android:layout_marginTop="20dp"
+        android:padding="12dp"
+        android:background="#F0F0F0"
+        android:text="等待操作..." />
 </LinearLayout>
