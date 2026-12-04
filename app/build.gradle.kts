@@ -11,8 +11,8 @@ android {
         applicationId = "com.local.faceswap"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 2
+        versionName = "0.2"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
     buildTypes {
@@ -30,4 +30,5 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.6.1")
     implementation("com.google.android.material:material:1.11.0")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.17.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
 }
