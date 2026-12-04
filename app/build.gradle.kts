@@ -11,12 +11,34 @@ android {
         applicationId = "com.local.faceswap"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "0.2"
+        
+        // 🌟 自动版本号：用“距 1970 年的分钟数”做版本号
+        // 只要间隔超过 1 分钟打包，版本号就一定比上一次大，可以直接覆盖安装
+        val stamp = (System.currentTimeMillis() / 60000L).toInt()
+        versionCode = stamp
+        versionName = "1.0.$stamp"
+        
         ndk { abiFilters += listOf("arm64-v8a") }
     }
+
+    // 🌟 固定签名：只要签名文件一致，不管打包多少次，签名都不变
+    signingConfigs {
+        create("fixed") {
+            storeFile = file("faceswap-debug.jks") // 放在 app/ 目录下
+            storePassword = "faceswap123"
+            keyAlias = "faceswap"
+            keyPassword = "faceswap123"
+        }
+    }
+
     buildTypes {
-        release { isMinifyEnabled = false }
+        debug {
+            signingConfig = signingConfigs.getByName("fixed")
+        }
+        release {
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("fixed")
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
