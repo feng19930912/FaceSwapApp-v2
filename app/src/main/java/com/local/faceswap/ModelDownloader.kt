@@ -2,11 +2,11 @@ package com.local.faceswap
 
 import android.content.Context
 import java.io.File
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
 object ModelDownloader {
-    // 模型信息，注意 URL 已经换成国内镜像站 hf-mirror.com
     data class ModelInfo(val name: String, val url: String, val minSize: Long)
 
     val MODELS = listOf(
@@ -26,43 +26,42 @@ object ModelDownloader {
 
         for (info in MODELS) {
             val file = File(dir, info.name)
-            // 已经下好了就跳过
             if (file.exists() && file.length() >= info.minSize) continue
 
-            // 断点续传：看看本地有没有下了一半的
-            val existingLength = if (file.exists()) file.length() else 0L
+            var existingLength = 0L
+            if (file.exists()) {
+                existingLength = file.length()
+            }
             
             val conn = URL(info.url).openConnection() as HttpURLConnection
             conn.connectTimeout = 15000
-            conn.readTimeout = 30000 // 读超时加长一点，防止下载大文件时网络波动被切断
+            conn.readTimeout = 30000
             conn.instanceFollowRedirects = true
-            // 伪装成浏览器，防止被镜像站拦截
             conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
             
-            // 如果有下载了一半的，告诉服务器我们要从那里继续下
             if (existingLength > 0) {
                 conn.setRequestProperty("Range", "bytes=$existingLength-")
             }
 
             try {
                 val responseCode = conn.responseCode
-                // 206 = 断点续传成功，200 = 服务器不支持断点，重新开始下
-                val isResume = responseCode == HttpURLConnection.HTTP_PARTIAL
+                val isResume = (responseCode == HttpURLConnection.HTTP_PARTIAL)
+                
                 if (responseCode != HttpURLConnection.HTTP_OK && !isResume) {
                     throw Exception("服务器返回错误代码 $responseCode")
                 }
+                
+                if (!isResume) {
+                    existingLength = 0L // 服务器不支持续传，从头开始
+                }
 
-                val totalSize = if (isResume) existingLength + conn.contentLengthLong else conn.contentLengthLong
+                val contentLength = conn.contentLengthLong
+                val totalSize = if (contentLength > 0) existingLength + contentLength else -1L
                 
                 conn.inputStream.use { input ->
-                    file.outputStream().use { output ->
-                        if (!isResume && existingLength > 0) {
-                            // 如果服务器不支持续传，只能把原来残缺的文件清空重头下
-                            file.delete()
-                        }
-                        // 如果是续传，就用 append = true
-                        val out = if (isResume) file.outputStream().append() else output
-                        val buffer = ByteArray(1 shl 20) // 1MB 缓冲
+                    // 使用 FileOutputStream 的 append 参数，避免之前流嵌套的怪异写法
+                    FileOutputStream(file, isResume).use { out ->
+                        val buffer = ByteArray(1 shl 20)
                         var bytesRead: Int
                         var totalRead = existingLength
                         var lastUpdate = 0L
@@ -71,22 +70,25 @@ object ModelDownloader {
                             out.write(buffer, 0, bytesRead)
                             totalRead += bytesRead
                             
-                            // 每500毫秒更新一次界面，防止卡顿
                             val now = System.currentTimeMillis()
-                            if (now - lastUpdate > 500) {
-                                val progress = if (totalSize > 0) (totalRead * 100 / totalSize) else 0
-                                val currentMb = totalRead / 1024 / 1024
-                                val totalMb = totalSize / 1024 / 1024
-                                onProgress("正在下载 ${info.name}\n进度：$progress% ($currentMb / $totalMb MB)")
+                            if (now - lastUpdate > 500) { // 每 500ms 刷新一次界面
+                                val currentMb = totalRead / (1024 * 1024)
+                                if (totalSize > 0) {
+                                    val totalMb = totalSize / (1024 * 1024)
+                                    // 使用 Double 计算百分比，然后强制转为 Int，彻底杜绝类型推断报错
+                                    val progress = ((totalRead.toDouble() / totalSize) * 100).toInt()
+                                    onProgress("正在下载 ${info.name}\n进度：$progress% ($currentMb / $totalMb MB)")
+                                } else {
+                                    onProgress("正在下载 ${info.name}\n已下载：$currentMb MB")
+                                }
                                 lastUpdate = now
                             }
                         }
                         out.flush()
-                        out.close()
                     }
                 }
             } catch (e: Exception) {
-                throw Exception("下载 ${info.name} 失败，网络可能中断。\n请重新点击下载按钮，会断点续传！")
+                throw Exception("下载 ${info.name} 失败：${e.message}\n请重新点击下载，会断点续传！")
             } finally {
                 conn.disconnect()
             }
