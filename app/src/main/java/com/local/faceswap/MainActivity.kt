@@ -73,7 +73,7 @@ class MainActivity : AppCompatActivity() {
 
         btnSelectFace.setOnClickListener { pickFace.launch("image/*") }
         btnSelectVideo.setOnClickListener { pickVideo.launch("video/*") }
-        btnStart.setOnClickListener { startVideoProcess() }
+        btnStart.setOnClickListener { runFirstFrameTest() }
 
         updateModelStatus()
     }
@@ -126,55 +126,58 @@ class MainActivity : AppCompatActivity() {
         return contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOptions) }
     }
 
-    private fun startVideoProcess() {
+    // 🌟 绝对安全的单帧测试方法
+    private fun runFirstFrameTest() {
         btnStart.isEnabled = false
         progressBar.visibility = android.view.View.VISIBLE
         progressBar.progress = 0
-        tvStatus.text = "🚀 正在准备引擎..."
+        tvStatus.text = "正在初始化引擎和提取特征..."
 
         lifecycleScope.launch {
             try {
-                // 1. 提取特征（在后台跑）
                 val avgFeature = withContext(Dispatchers.IO) {
                     if (engine == null) engine = SwapEngine(File(filesDir, "models").absolutePath)
-                    
-                    val sumFeature = FloatArray(512)
-                    for ((index, uri) in faceUris.withIndex()) {
-                        withContext(Dispatchers.Main) { tvStatus.text = "正在解析人脸照片 (${index + 1}/${faceUris.size})..." }
-                        val bmp = loadSafeBitmap(uri) ?: continue
-                        engine!!.extractSingleFeature(bmp, sumFeature)
-                        bmp.recycle()
+                    val bitmaps = mutableListOf<Bitmap>()
+                    for (uri in faceUris) {
+                        loadSafeBitmap(uri)?.let { bitmaps.add(it) }
                     }
-                    engine!!.normalizeFeature(sumFeature)
+                    val feature = engine!!.getAvgFaceFeature(bitmaps)
+                    bitmaps.forEach { it.recycle() }
+                    feature
                 }
 
-                // 2. 开始视频换脸
-                withContext(Dispatchers.Main) { tvStatus.text = "开始逐帧处理视频..." }
-                
-                val savedUri = withContext(Dispatchers.IO) {
-                    VideoProcessor.processVideo(
-                        context = this@MainActivity,
-                        videoUri = videoUri!!,
-                        engine = engine!!,
-                        feature = avgFeature
-                    ) { progress, previewBmp ->
-                        withContext(Dispatchers.Main) {
-                            progressBar.progress = progress
-                            tvStatus.text = "处理中... $progress%\n(此时千万别退后台)"
-                            if (previewBmp != null) ivResult.setImageBitmap(previewBmp)
-                        }
-                    }
+                withContext(Dispatchers.Main) { tvStatus.text = "正在提取视频第一帧..." }
+
+                val firstFrame = withContext(Dispatchers.IO) {
+                    val retriever = android.media.MediaMetadataRetriever()
+                    retriever.setDataSource(this@MainActivity, videoUri)
+                    val frame = retriever.getFrameAtTime(0)
+                    retriever.release()
+                    frame ?: throw Exception("无法读取视频第一帧")
                 }
 
-                // 3. 处理完毕
+                withContext(Dispatchers.Main) { tvStatus.text = "正在执行换脸推理..." }
+
+                val (resultBmp, fps) = withContext(Dispatchers.IO) {
+                    var bmp: Bitmap? = null
+                    val startMs = System.currentTimeMillis()
+                    val loopCount = 5
+                    for (i in 0 until loopCount) {
+                        bmp = engine!!.swapFrame(firstFrame, avgFeature)
+                    }
+                    val avgMs = (System.currentTimeMillis() - startMs) / loopCount.toFloat()
+                    Pair(bmp, (1000 / avgMs).toInt())
+                }
+
                 withContext(Dispatchers.Main) {
                     progressBar.progress = 100
-                    tvStatus.text = "🎉 视频处理完成！\n已保存到相册 Movies/FaceSwap 文件夹。"
-                    Toast.makeText(this@MainActivity, "保存成功！去相册看看吧。", Toast.LENGTH_LONG).show()
+                    ivResult.setImageBitmap(resultBmp)
+                    tvStatus.text = "🎉 第一帧测试成功！\n单次耗时：${(1000/fps)} ms\n理论帧率：$fps FPS\n\n如果此时脸完美换上了，请告诉我！"
+                    resultBmp?.recycle()
                 }
 
             } catch (e: Throwable) {
-                tvStatus.text = "处理失败：\n${e.message}"
+                tvStatus.text = "测试失败：\n${e.message}"
             } finally {
                 progressBar.visibility = android.view.View.GONE
                 checkReady()
