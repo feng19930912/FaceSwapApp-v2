@@ -48,12 +48,10 @@ class SwapEngine(modelDir: String) {
     init {
         try {
             val opt = OrtSession.SessionOptions()
+            // 🌟 去掉所有花里胡哨的加速，只用最基础的 4 线程 CPU。
+            // 如果这还跑不了，说明你下的模型在手机上绝对跑不了。
+            opt.setIntraOpNumThreads(4)
             opt.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            try {
-                opt.addXnnpack(mapOf("intra_op_num_threads" to "4"))
-            } catch (e: Throwable) {
-                opt.setIntraOpNumThreads(4)
-            }
 
             val arcFile = File("$modelDir/w600k_r50.onnx")
             if (!arcFile.exists()) throw Exception("找不到特征模型 w600k_r50.onnx")
@@ -67,7 +65,6 @@ class SwapEngine(modelDir: String) {
 
             swapSession = env.createSession(swapFile.absolutePath, opt)
 
-            // 🌟 严格匹配输入名，不搞瞎猜
             val inputs = swapSession.inputNames.toList()
             if (inputs.size < 2) throw Exception("换脸模型输入数量不足，不是标准的换脸模型")
             
@@ -78,7 +75,6 @@ class SwapEngine(modelDir: String) {
             sourceTensor = OnnxTensor.createTensor(env, sourceFb, longArrayOf(1, 512))
             arcTensor = OnnxTensor.createTensor(env, arcFb, longArrayOf(1, 3, 112, 112))
         } catch (e: Throwable) {
-            // 把所有底层的初始化错误全部翻译出来
             throw Exception("引擎初始化失败: ${e.message}", e)
         }
     }
@@ -102,7 +98,7 @@ class SwapEngine(modelDir: String) {
             val result = try {
                 arcSession.run(mapOf(arcSession.inputNames.first() to arcTensor))
             } catch (e: Throwable) {
-                throw Exception("特征模型推理崩溃，文件损坏或格式不对: ${e.message}", e)
+                throw Exception("特征模型推理崩溃: ${e.message}", e)
             }
 
             try {
@@ -111,8 +107,6 @@ class SwapEngine(modelDir: String) {
                 outBuf.rewind()
                 outBuf.get(arcOutArr, 0, 512)
                 for (i in 0 until 512) sum[i] += arcOutArr[i]
-            } catch (e: Throwable) {
-                throw Exception("提取特征数据失败: ${e.message}", e)
             } finally {
                 result.close()
             }
@@ -128,9 +122,8 @@ class SwapEngine(modelDir: String) {
     }
 
     fun swapFrame(targetBmp: Bitmap, sourceEmbedding: FloatArray): Bitmap {
-        if (targetBmp.isRecycled) throw Exception("视频画面已经被回收，无法处理")
         if (targetBmp.width < size || targetBmp.height < size) {
-            throw Exception("视频分辨率太小 (${targetBmp.width}x${targetBmp.height})，无法进行对齐")
+            throw Exception("视频分辨率太小，无法进行对齐")
         }
 
         val cx = targetBmp.width / 2
@@ -162,7 +155,8 @@ class SwapEngine(modelDir: String) {
         val result = try {
             swapSession.run(mapOf(swapInputName to targetTensor, swapSourceName to sourceTensor))
         } catch (e: Throwable) {
-            throw Exception("换脸模型推理崩溃，请确保用的是标准 InSwapper 模型: ${e.message}", e)
+            // 这是最容易报错的地方，如果模型不支持，这里会抛出 IllegalStateException
+            throw Exception("换脸模型推理崩溃。提示：你可能下了一个不兼容手机的精简版模型，建议去下官方的 529MB 版本。异常：${e.message}", e)
         }
 
         try {
@@ -171,7 +165,7 @@ class SwapEngine(modelDir: String) {
             outBuf.rewind()
             val requiredLen = 3 * plane
             if (outBuf.remaining() < requiredLen) {
-                throw Exception("模型输出长度只有 ${outBuf.remaining()}，不足 128x128！你导入的绝对不是换脸模型。")
+                throw Exception("模型输出长度不足，导入的不是 128x128 的换脸模型！")
             }
             outBuf.get(swappedCHW, 0, requiredLen)
         } catch (e: Throwable) {
