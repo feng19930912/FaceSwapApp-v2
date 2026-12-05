@@ -9,15 +9,35 @@
         android:id="@+id/btnImport"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="1. 导入本地模型（一次性全选3个）" />
+        android:text="1. 导入本地模型（选所有 .onnx 文件）" />
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="16dp"
+        android:text="选择换脸模型：" />
+
+    <Spinner
+        android:id="@+id/spinnerModels"
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:layout_marginBottom="16dp" />
 
     <Button
         android:id="@+id/btnSelectFace"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="16dp"
-        android:text="2. 选人脸照片"
+        android:text="2. 选人脸照片（可多选）"
         android:enabled="false"/>
+        
+    <TextView
+        android:id="@+id/tvFaceCount"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="尚未选择人脸照片"
+        android:textColor="#666666"
+        android:gravity="center"
+        android:layout_marginBottom="8dp"/>
 
     <Button
         android:id="@+id/btnSelectVideo"
@@ -41,5 +61,5 @@
         android:layout_marginTop="20dp"
         android:padding="12dp"
         android:background="#F0F0F0"
-        android:text="等待操作...请先导入3个模型文件" />
+        android:text="等待操作..." />
 </LinearLayout>
