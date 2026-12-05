@@ -55,17 +55,23 @@ class SwapEngine(modelDir: String) {
         }
 
         val arcFile = File("$modelDir/w600k_r50.onnx")
+        if (!arcFile.exists()) throw Exception("找不到特征模型 w600k_r50.onnx")
         arcSession = env.createSession(arcFile.absolutePath, opt)
 
         val swapFile = File(modelDir).listFiles { _, name -> name.endsWith(".onnx") }
             ?.firstOrNull { !it.name.contains("det_10g") && !it.name.contains("w600k") }
             ?: throw Exception("找不到换脸模型")
+            
+        if (!swapFile.exists()) throw Exception("换脸模型文件不存在")
 
         swapSession = env.createSession(swapFile.absolutePath, opt)
 
-        val swapInputs = swapSession.inputNames.toList()
-        swapInputName = swapInputs.firstOrNull { it.contains("target", ignoreCase = true) } ?: swapInputs[1]
-        swapSourceName = swapInputs.firstOrNull { it.contains("source", ignoreCase = true) } ?: swapInputs[0]
+        // 🌟 严格匹配输入名，不搞瞎猜
+        val inputs = swapSession.inputNames.toList()
+        if (inputs.size < 2) throw Exception("换脸模型输入数量不足，不是标准的换脸模型")
+        
+        swapInputName = inputs.first { it.contains("target", true) }
+        swapSourceName = inputs.first { it.contains("source", true) }
 
         targetTensor = OnnxTensor.createTensor(env, targetFb, longArrayOf(1, 3, size.toLong(), size.toLong()))
         sourceTensor = OnnxTensor.createTensor(env, sourceFb, longArrayOf(1, 512))
@@ -78,7 +84,6 @@ class SwapEngine(modelDir: String) {
         for (bmp in bitmaps) {
             val scaled = Bitmap.createScaledBitmap(bmp, 112, 112, true)
             scaled.getPixels(arcPxArray, 0, 112, 0, 0, 112, 112)
-            
             for (i in 0 until 112 * 112) {
                 val p = arcPxArray[i]
                 arcCHW[i] = (((p shr 16) and 0xFF) - 127.5f) / 127.5f
@@ -96,10 +101,11 @@ class SwapEngine(modelDir: String) {
                 outBuf.rewind()
                 outBuf.get(arcOutArr, 0, 512)
                 for (i in 0 until 512) sum[i] += arcOutArr[i]
+            } catch (e: Exception) {
+                throw Exception("特征提取失败，模型可能损坏: ${e.message}")
             } finally {
                 result.close()
             }
-            // 🌟 大哥提到的：回收缩放图
             if (scaled !== bmp) scaled.recycle()
         }
         var normSquared = 0f
@@ -112,6 +118,10 @@ class SwapEngine(modelDir: String) {
     }
 
     fun swapFrame(targetBmp: Bitmap, sourceEmbedding: FloatArray): Bitmap {
+        if (targetBmp.width < size || targetBmp.height < size) {
+            throw Exception("视频分辨率太小，无法进行对齐")
+        }
+
         val cx = targetBmp.width / 2
         val cy = targetBmp.height / 2
         val r = min(cx, cy)
@@ -143,7 +153,13 @@ class SwapEngine(modelDir: String) {
             val output = result[0] as OnnxTensor
             val outBuf = output.floatBuffer
             outBuf.rewind()
-            outBuf.get(swappedCHW, 0, 3 * plane)
+            val requiredLen = 3 * plane
+            if (outBuf.remaining() < requiredLen) {
+                throw Exception("换脸模型输出尺寸异常，长度不足！你可能导入了错误的模型文件。")
+            }
+            outBuf.get(swappedCHW, 0, requiredLen)
+        } catch (e: Exception) {
+            throw Exception("换脸推理失败，模型可能不兼容: ${e.message}")
         } finally {
             result.close()
         }
@@ -155,7 +171,6 @@ class SwapEngine(modelDir: String) {
             pxArray[i] = Color.rgb(rC, gC, bC)
         }
         val swappedBmp = Bitmap.createBitmap(pxArray, size, size, Bitmap.Config.ARGB_8888)
-
         applyColorTransfer(swappedBmp, scaled)
 
         val maskedFace = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
@@ -176,7 +191,6 @@ class SwapEngine(modelDir: String) {
         val canvas = Canvas(finalBmp)
         canvas.drawBitmap(maskedFace, null, destRect, Paint(Paint.FILTER_BITMAP_FLAG))
 
-        // 🌟 回收临时图
         cropped.recycle()
         scaled.recycle()
         swappedBmp.recycle()
