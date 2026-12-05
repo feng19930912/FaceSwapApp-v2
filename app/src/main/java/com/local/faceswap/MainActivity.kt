@@ -168,3 +168,41 @@ class MainActivity : AppCompatActivity() {
         return result
     }
 }
+// ...前面代码保持不变...
+
+        btnStart.setOnClickListener {
+            btnStart.isEnabled = false
+            tvStatus.text = "正在提取视频第一帧并执行“移植”换脸..."
+            
+            lifecycleScope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        if (engine == null) {
+                            engine = SwapEngine(File(filesDir, "models").absolutePath)
+                        }
+                        
+                        val bitmaps = faceUris.map { 
+                            android.provider.MediaStore.Images.Media.getBitmap(contentResolver, it) 
+                        }
+                        val avgFeature = engine!!.getAvgFaceFeature(bitmaps)
+
+                        val retriever = android.media.MediaMetadataRetriever()
+                        retriever.setDataSource(this@MainActivity, videoUri)
+                        val firstFrame = retriever.getFrameAtTime(0) ?: throw Exception("无法读取视频帧")
+                        retriever.release()
+
+                        // 🌟 注意这里：直接调用 swapFrame，内部已经实现了完全替换和边缘渐变
+                        val resultBmp = engine!!.swapFrame(firstFrame, avgFeature)
+
+                        withContext(Dispatchers.Main) {
+                            ivResult.setImageBitmap(resultBmp)
+                            tvStatus.text = "换脸成功！请查看人物五官是否已完全变成照片里的人。"
+                        }
+                    }
+                } catch (e: Throwable) {
+                    tvStatus.text = "换脸失败：${e.message}"
+                } finally {
+                    btnStart.isEnabled = true
+                }
+            }
+        }
