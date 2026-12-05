@@ -52,10 +52,10 @@ class FaceSelectionView(
 
     init {
         val density = resources.displayMetrics.density
-        layoutParams = LayoutParams(
-            LayoutParams.MATCH_PARENT,
-            (420f * density).toInt()
-        )
+        layoutParams = ViewGroup.LayoutParams(
+    ViewGroup.LayoutParams.MATCH_PARENT,
+    (420f * density).toInt()
+)
     }
 
     override fun onDraw(canvas: Canvas) {
