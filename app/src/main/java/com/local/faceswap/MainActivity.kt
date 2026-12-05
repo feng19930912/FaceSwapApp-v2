@@ -162,9 +162,8 @@ class MainActivity : AppCompatActivity() {
                 withContext(Dispatchers.Main) { 
                     progressBar.progress = 70
                     tvStatus.text = "正在执行换脸推理..." 
-                  } 
+                }
 
-                // 🌟 修复：去掉了多余的强转，让返回的 Bitmap 正常显示
                 val resultBmp = withContext(Dispatchers.IO) {
                     engine!!.swapFrame(firstFrame, avgFeature)
                 }
@@ -174,14 +173,14 @@ class MainActivity : AppCompatActivity() {
                     ivResult.setImageBitmap(resultBmp)
                     tvStatus.text = "🎉 第一帧测试成功！请查看上方图片。"
                     Toast.makeText(this@MainActivity, "换脸成功！图片已显示", Toast.LENGTH_LONG).show()
-                    // 🌟 千万别在这里 recycle() 图片！否则会变白屏。
                 }
 
             } catch (e: Throwable) {
-                // 🌟 增加弹窗报错，绝不静默失败
-                val errMsg = e.message ?: e.javaClass.simpleName
+                // 🌟 核心：暴力打印出所有堆栈，这次绝对不可能是哑巴报错！
+                val errMsg = "【异常类】${e.javaClass.name}\n【信息】${e.message}\n【位置】" +
+                             e.stackTrace.take(4).joinToString("\n") { it.toString() }
                 tvStatus.text = "测试失败：\n$errMsg"
-                Toast.makeText(this@MainActivity, "出错啦：$errMsg", Toast.LENGTH_LONG).show()
+                Toast.makeText(this@MainActivity, "出错啦！请截图看下方详细信息", Toast.LENGTH_LONG).show()
             } finally {
                 progressBar.visibility = android.view.View.GONE
                 checkReady()
