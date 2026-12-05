@@ -6,22 +6,25 @@
     android:padding="24dp">
 
     <Button
-        android:id="@+id/btnDownload"
+        android:id="@+id/btnImport"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="1. 下载模型（约 700MB）" />
+        android:text="1. 导入本地模型（一次性全选3个）" />
 
     <Button
         android:id="@+id/btnSelectFace"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="2. 选人脸照片" />
+        android:layout_marginTop="16dp"
+        android:text="2. 选人脸照片"
+        android:enabled="false"/>
 
     <Button
         android:id="@+id/btnSelectVideo"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="3. 选目标视频" />
+        android:text="3. 选目标视频"
+        android:enabled="false"/>
 
     <Button
         android:id="@+id/btnStart"
@@ -38,5 +41,5 @@
         android:layout_marginTop="20dp"
         android:padding="12dp"
         android:background="#F0F0F0"
-        android:text="等待操作..." />
+        android:text="等待操作...请先导入3个模型文件" />
 </LinearLayout>
