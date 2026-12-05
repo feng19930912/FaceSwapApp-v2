@@ -1,9 +1,7 @@
 name: build_apk
 
 on:
-  workflow_dispatch:
-  push:
-    branches: [ main ]
+  workflow_dispatch: # 🌟 只保留这个，表示只能在网页上手动点击触发
 
 jobs:
   build:
@@ -27,3 +25,4 @@ jobs:
         with:
           name: app-debug
           path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 1 # 1天后自动删除，防止空间爆满
