@@ -40,7 +40,7 @@
             android:layout_width="match_parent"
             android:layout_height="60dp"
             android:layout_marginTop="20dp"
-            android:text="4. 开始换脸并生成视频"
+            android:text="4. 检测首帧并选择目标人脸"
             android:enabled="false"/>
 
         <ProgressBar
