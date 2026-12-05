@@ -23,12 +23,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnSelectVideo: Button
     private lateinit var btnStart: Button
     private lateinit var ivResult: ImageView
+    private lateinit var progressBar: ProgressBar
 
     private var faceUris: List<Uri> = emptyList()
     private var videoUri: Uri? = null
     private var engine: SwapEngine? = null
-    
-    // 🌟 新增：模型是否就绪的状态锁
     private var modelsReady = false
 
     private lateinit var importDet: ActivityResultLauncher<String>
@@ -62,16 +61,11 @@ class MainActivity : AppCompatActivity() {
         btnSelectVideo = findViewById(R.id.btnSelectVideo)
         btnStart = findViewById(R.id.btnStart)
         ivResult = findViewById(R.id.ivResult)
+        progressBar = findViewById(R.id.progressBar)
 
-        importDet = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-            importModel(uri, "det_10g.onnx")
-        }
-        importArc = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-            importModel(uri, "w600k_r50.onnx")
-        }
-        importSwap = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-            importModel(uri, "inswapper_128_fp16.onnx")
-        }
+        importDet = registerForActivityResult(ActivityResultContracts.GetContent()) { uri -> importModel(uri, "det_10g.onnx") }
+        importArc = registerForActivityResult(ActivityResultContracts.GetContent()) { uri -> importModel(uri, "w600k_r50.onnx") }
+        importSwap = registerForActivityResult(ActivityResultContracts.GetContent()) { uri -> importModel(uri, "inswapper_128_fp16.onnx") }
 
         findViewById<Button>(R.id.btnImportDet).setOnClickListener { importDet.launch("*/*") }
         findViewById<Button>(R.id.btnImportArc).setOnClickListener { importArc.launch("*/*") }
@@ -79,8 +73,7 @@ class MainActivity : AppCompatActivity() {
 
         btnSelectFace.setOnClickListener { pickFace.launch("image/*") }
         btnSelectVideo.setOnClickListener { pickVideo.launch("video/*") }
-
-        btnStart.setOnClickListener { startTest() }
+        btnStart.setOnClickListener { startVideoProcess() }
 
         updateModelStatus()
     }
@@ -92,10 +85,7 @@ class MainActivity : AppCompatActivity() {
                 withContext(Dispatchers.IO) {
                     val destDir = File(filesDir, "models")
                     if (!destDir.exists()) destDir.mkdirs()
-                    
-                    // 🌟 修复：严格校验输入流
-                    val input = contentResolver.openInputStream(uri) ?: error("无法打开所选文件")
-                    
+                    val input = contentResolver.openInputStream(uri) ?: error("无法打开文件")
                     input.use { inStream ->
                         FileOutputStream(File(destDir, targetName)).use { outStream ->
                             inStream.copyTo(outStream)
@@ -103,7 +93,6 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 updateModelStatus()
-                Toast.makeText(this@MainActivity, "导入成功", Toast.LENGTH_SHORT).show()
             } catch (e: Throwable) {
                 tvStatus.text = "导入失败：${e.message}"
             }
@@ -116,69 +105,78 @@ class MainActivity : AppCompatActivity() {
         val arc = File(destDir, "w600k_r50.onnx").exists()
         val swp = File(destDir, "inswapper_128_fp16.onnx").exists()
 
-        // 🌟 修复：更新模型状态锁
         modelsReady = det && arc && swp
-
-        tvModelStatus.text = "当前模型仓库：\n" +
-                "检测模型: ${if (det) "✅ 已导入" else "❌ 缺失"}\n" +
-                "特征模型: ${if (arc) "✅ 已导入" else "❌ 缺失"}\n" +
-                "换脸模型: ${if (swp) "✅ 已导入" else "❌ 缺失"}"
-
+        tvModelStatus.text = "当前模型仓库：\n检测模型: ${if (det) "✅" else "❌"}\n特征模型: ${if (arc) "✅" else "❌"}\n换脸模型: ${if (swp) "✅" else "❌"}"
         btnSelectFace.isEnabled = modelsReady
         btnSelectVideo.isEnabled = modelsReady
         checkReady()
     }
 
     private fun checkReady() {
-        // 🌟 修复：三重严格判断
         btnStart.isEnabled = modelsReady && faceUris.isNotEmpty() && videoUri != null
     }
 
-    private fun startTest() {
+    private fun loadSafeBitmap(uri: Uri): Bitmap? {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
+        var sampleSize = 1
+        val maxDim = maxOf(options.outWidth, options.outHeight)
+        while (maxDim / sampleSize > 800) sampleSize *= 2
+        val decodeOptions = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        return contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOptions) }
+    }
+
+    private fun startVideoProcess() {
         btnStart.isEnabled = false
-        tvStatus.text = "正在测试极速引擎...\n(首次加载可能需要几秒钟)"
+        progressBar.visibility = android.view.View.VISIBLE
+        progressBar.progress = 0
+        tvStatus.text = "🚀 正在准备引擎..."
 
         lifecycleScope.launch {
             try {
-                withContext(Dispatchers.IO) {
-                    if (engine == null) {
-                        engine = SwapEngine(File(filesDir, "models").absolutePath)
+                // 1. 提取特征（在后台跑）
+                val avgFeature = withContext(Dispatchers.IO) {
+                    if (engine == null) engine = SwapEngine(File(filesDir, "models").absolutePath)
+                    
+                    val sumFeature = FloatArray(512)
+                    for ((index, uri) in faceUris.withIndex()) {
+                        withContext(Dispatchers.Main) { tvStatus.text = "正在解析人脸照片 (${index + 1}/${faceUris.size})..." }
+                        val bmp = loadSafeBitmap(uri) ?: continue
+                        engine!!.extractSingleFeature(bmp, sumFeature)
+                        bmp.recycle()
                     }
+                    engine!!.normalizeFeature(sumFeature)
+                }
 
-                    val bitmaps = faceUris.map { uri ->
-                        contentResolver.openInputStream(uri)?.use {
-                            BitmapFactory.decodeStream(it)
-                        } ?: throw Exception("无法读取照片")
-                    }
-                    val avgFeature = engine!!.getAvgFaceFeature(bitmaps)
-
-                    val retriever = android.media.MediaMetadataRetriever()
-                    retriever.setDataSource(this@MainActivity, videoUri)
-                    val firstFrame = retriever.getFrameAtTime(0) ?: throw Exception("无法读取视频帧")
-                    retriever.release()
-
-                    var resultBmp: Bitmap? = null
-                    val startMs = System.currentTimeMillis()
-                    val loopCount = 5
-                    for (i in 0 until loopCount) {
-                        resultBmp = engine!!.swapFrame(firstFrame, avgFeature)
-                    }
-                    val endMs = System.currentTimeMillis()
-
-                    val avgMs = (endMs - startMs) / loopCount.toFloat()
-                    val fps = if (avgMs > 0) (1000 / avgMs).toInt() else 0
-
-                    withContext(Dispatchers.Main) {
-                        ivResult.setImageBitmap(resultBmp)
-                        tvStatus.text = "🔥 硬件加速已开启！\n\n" +
-                                "单次换脸耗时：${avgMs.toInt()} 毫秒\n" +
-                                "理论帧率：$fps 帧/秒 (FPS)\n\n"
+                // 2. 开始视频换脸
+                withContext(Dispatchers.Main) { tvStatus.text = "开始逐帧处理视频..." }
+                
+                val savedUri = withContext(Dispatchers.IO) {
+                    VideoProcessor.processVideo(
+                        context = this@MainActivity,
+                        videoUri = videoUri!!,
+                        engine = engine!!,
+                        feature = avgFeature
+                    ) { progress, previewBmp ->
+                        withContext(Dispatchers.Main) {
+                            progressBar.progress = progress
+                            tvStatus.text = "处理中... $progress%\n(此时千万别退后台)"
+                            if (previewBmp != null) ivResult.setImageBitmap(previewBmp)
+                        }
                     }
                 }
+
+                // 3. 处理完毕
+                withContext(Dispatchers.Main) {
+                    progressBar.progress = 100
+                    tvStatus.text = "🎉 视频处理完成！\n已保存到相册 Movies/FaceSwap 文件夹。"
+                    Toast.makeText(this@MainActivity, "保存成功！去相册看看吧。", Toast.LENGTH_LONG).show()
+                }
+
             } catch (e: Throwable) {
-                tvStatus.text= "测试失败：\n${e.stackTraceToString()}"
+                tvStatus.text = "处理失败：\n${e.message}"
             } finally {
-                // 🌟 修复：完毕后根据状态恢复，而不是无脑 true
+                progressBar.visibility = android.view.View.GONE
                 checkReady()
             }
         }
