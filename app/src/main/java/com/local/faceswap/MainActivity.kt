@@ -3,8 +3,7 @@ package com.local.faceswap
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
-import android.widget.Button
-import android.widget.TextView
+import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
@@ -16,17 +15,22 @@ import java.io.FileOutputStream
 
 class MainActivity : AppCompatActivity() {
     private lateinit var tvStatus: TextView
+    private lateinit var tvFaceCount: TextView
     private lateinit var btnImport: Button
     private lateinit var btnSelectFace: Button
     private lateinit var btnSelectVideo: Button
     private lateinit var btnStart: Button
+    private lateinit var spinnerModels: Spinner
 
-    private var modelsReady = false
+    // 改为列表，存多张照片
+    private var faceUris: List<Uri> = emptyList()
+    private var videoUri: Uri? = null
+    
+    private var availableSwapModels = listOf<String>()
 
     private val pickModels = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         if (uris == null || uris.isEmpty()) return@registerForActivityResult
-        
-        tvStatus.text = "正在导入模型，请稍候..."
+        tvStatus.text = "正在导入模型..."
         btnImport.isEnabled = false
         
         lifecycleScope.launch {
@@ -34,37 +38,23 @@ class MainActivity : AppCompatActivity() {
                 withContext(Dispatchers.IO) {
                     val destDir = File(filesDir, "models")
                     if (!destDir.exists()) destDir.mkdirs()
-
                     for (uri in uris) {
                         val originalName = getFileName(uri) ?: "unknown.onnx"
                         var targetName = originalName
-                        if (originalName == "inswapper_128.onnx") {
-                            targetName = "inswapper_128_fp16.onnx"
-                        }
+                        if (originalName.contains("det_10g", ignoreCase = true)) targetName = "det_10g.onnx"
+                        else if (originalName.contains("w600k", ignoreCase = true)) targetName = "w600k_r50.onnx"
 
-                        val destFile = File(destDir, targetName)
-                        contentResolver.openInputStream(uri)?.use { input ->
-                            FileOutputStream(destFile).use { output ->
-                                input.copyTo(output, 1 shl 20)
+                        if (targetName.endsWith(".onnx", ignoreCase = true)) {
+                            contentResolver.openInputStream(uri)?.use { input ->
+                                FileOutputStream(File(destDir, targetName)).use { output ->
+                                    input.copyTo(output, 1 shl 20)
+                                }
                             }
                         }
                     }
                 }
-                
-                val report = withContext(Dispatchers.IO) {
-                    ModelTester.testLoad(this@MainActivity)
-                }
-                tvStatus.text = report
-                
-                modelsReady = ModelDownloader.isDownloaded(this@MainActivity)
-                if (modelsReady) {
-                    btnSelectFace.isEnabled = true
-                    btnSelectVideo.isEnabled = true
-                    tvStatus.text = "$report\n\n准备就绪！可以选照片和视频了。"
-                } else {
-                    tvStatus.text = "校验失败，请确保选对了3个模型文件。\n\n$report"
-                }
-
+                refreshModelList()
+                tvStatus.text = "导入完成！请从上方下拉框选择换脸模型。"
             } catch (e: Throwable) {
                 tvStatus.text = "导入出错：${e.message}"
             } finally {
@@ -73,35 +63,87 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // 🌟 核心改动：多选照片
+    private val pickFace = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+        if (!uris.isNullOrEmpty()) {
+            faceUris = uris
+            tvFaceCount.text = "已选择 ${faceUris.size} 张人脸照片（用于特征融合）"
+            checkReady()
+        }
+    }
+
+    private val pickVideo = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            videoUri = uri
+            tvStatus.text = "已选目标视频"
+            checkReady()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         
         tvStatus = findViewById(R.id.tvStatus)
+        tvFaceCount = findViewById(R.id.tvFaceCount)
         btnImport = findViewById(R.id.btnImport)
         btnSelectFace = findViewById(R.id.btnSelectFace)
         btnSelectVideo = findViewById(R.id.btnSelectVideo)
         btnStart = findViewById(R.id.btnStart)
+        spinnerModels = findViewById(R.id.spinnerModels)
 
-        if (ModelDownloader.isDownloaded(this)) {
-            modelsReady = true
+        btnImport.setOnClickListener { pickModels.launch("*/*") }
+        
+        // 调起多选
+        btnSelectFace.setOnClickListener { pickFace.launch("image/*") }
+        
+        btnSelectVideo.setOnClickListener { pickVideo.launch("video/*") }
+        
+        btnStart.setOnClickListener {
+            val selectedModel = spinnerModels.selectedItem?.toString() ?: ""
+            tvStatus.text = "准备就绪！\n模型: $selectedModel\n照片: ${faceUris.size}张\n目标视频: $videoUri\n(下一批接入底层换脸引擎)"
+        }
+
+        refreshModelList()
+    }
+
+    private fun refreshModelList() {
+        val destDir = File(filesDir, "models")
+        val files = destDir.listFiles { _, name -> name.endsWith(".onnx", ignoreCase = true) } ?: emptyArray()
+        
+        val hasDet = files.any { it.name == "det_10g.onnx" }
+        val hasArc = files.any { it.name == "w600k_r50.onnx" }
+        
+        availableSwapModels = files.filter { 
+            it.name != "det_10g.onnx" && it.name != "w600k_r50.onnx" 
+        }.map { it.name }
+        
+        if (availableSwapModels.isNotEmpty()) {
+            spinnerModels.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, availableSwapModels)
+        }
+
+        val ready = hasDet && hasArc && availableSwapModels.isNotEmpty()
+        if (ready) {
             btnSelectFace.isEnabled = true
             btnSelectVideo.isEnabled = true
-            tvStatus.text = "模型已就绪！请选择照片和视频。"
+            checkReady()
+        } else {
+            btnSelectFace.isEnabled = false
+            btnSelectVideo.isEnabled = false
+            btnStart.isEnabled = false
+            if (files.isNotEmpty()) tvStatus.text = "模型不全：还需要检测(det_10g)和特征(w600k)模型。"
         }
+    }
 
-        btnImport.setOnClickListener {
-            pickModels.launch("*/*")
-        }
-
-        btnSelectFace.setOnClickListener {
-            // 留空，下一批写
-        }
-        btnSelectVideo.setOnClickListener {
-            // 留空，下一批写
-        }
-        btnStart.setOnClickListener {
-            // 留空
+    private fun checkReady() {
+        val modelsReady = availableSwapModels.isNotEmpty()
+        if (modelsReady && faceUris.isNotEmpty() && videoUri != null) {
+            btnStart.isEnabled = true
+            tvStatus.text = "准备就绪！点“开始换脸”测试。"
+        } else if (modelsReady && faceUris.isNotEmpty()) {
+            tvStatus.text = "已选 ${faceUris.size} 张人脸，请选择目标视频。"
+        } else if (modelsReady && videoUri != null) {
+            tvStatus.text = "已选视频，请选择人脸照片。"
         }
     }
 
@@ -112,9 +154,7 @@ class MainActivity : AppCompatActivity() {
             try {
                 if (cursor != null && cursor.moveToFirst()) {
                     val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (index != -1) {
-                        result = cursor.getString(index)
-                    }
+                    if (index != -1) result = cursor.getString(index)
                 }
             } finally {
                 cursor?.close()
@@ -123,9 +163,7 @@ class MainActivity : AppCompatActivity() {
         if (result == null) {
             result = uri.path
             val cut = result?.lastIndexOf('/') ?: -1
-            if (cut != -1) {
-                result = result?.substring(cut + 1)
-            }
+            if (cut != -1) result = result?.substring(cut + 1)
         }
         return result
     }
