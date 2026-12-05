@@ -126,12 +126,12 @@ class MainActivity : AppCompatActivity() {
         return contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOptions) }
     }
 
-    // 🌟 绝对安全的单帧测试方法
     private fun runFirstFrameTest() {
         btnStart.isEnabled = false
         progressBar.visibility = android.view.View.VISIBLE
-        progressBar.progress = 0
+        progressBar.progress = 10
         tvStatus.text = "正在初始化引擎和提取特征..."
+        Toast.makeText(this, "开始处理...", Toast.LENGTH_SHORT).show()
 
         lifecycleScope.launch {
             try {
@@ -146,38 +146,42 @@ class MainActivity : AppCompatActivity() {
                     feature
                 }
 
-                withContext(Dispatchers.Main) { tvStatus.text = "正在提取视频第一帧..." }
+                withContext(Dispatchers.Main) { 
+                    progressBar.progress = 40
+                    tvStatus.text = "正在提取视频第一帧..." 
+                }
 
                 val firstFrame = withContext(Dispatchers.IO) {
                     val retriever = android.media.MediaMetadataRetriever()
                     retriever.setDataSource(this@MainActivity, videoUri)
                     val frame = retriever.getFrameAtTime(0)
                     retriever.release()
-                    frame ?: throw Exception("无法读取视频第一帧")
+                    frame ?: throw Exception("无法读取视频第一帧，请换个视频试试")
                 }
 
-                withContext(Dispatchers.Main) { tvStatus.text = "正在执行换脸推理..." }
+                withContext(Dispatchers.Main) { 
+                    progressBar.progress = 70
+                    tvStatus.text = "正在执行换脸推理..." 
+                  } 
 
-                val (resultBmp, fps) = withContext(Dispatchers.IO) {
-                    var bmp: Bitmap? = null
-                    val startMs = System.currentTimeMillis()
-                    val loopCount = 5
-                    for (i in 0 until loopCount) {
-                        bmp = engine!!.swapFrame(firstFrame, avgFeature)
-                    }
-                    val avgMs = (System.currentTimeMillis() - startMs) / loopCount.toFloat()
-                    Pair(bmp, (1000 / avgMs).toInt())
+                // 🌟 修复：去掉了多余的强转，让返回的 Bitmap 正常显示
+                val resultBmp = withContext(Dispatchers.IO) {
+                    engine!!.swapFrame(firstFrame, avgFeature)
                 }
 
                 withContext(Dispatchers.Main) {
                     progressBar.progress = 100
                     ivResult.setImageBitmap(resultBmp)
-                    tvStatus.text = "🎉 第一帧测试成功！\n单次耗时：${(1000/fps)} ms\n理论帧率：$fps FPS\n\n如果此时脸完美换上了，请告诉我！"
-                    resultBmp?.recycle()
+                    tvStatus.text = "🎉 第一帧测试成功！请查看上方图片。"
+                    Toast.makeText(this@MainActivity, "换脸成功！图片已显示", Toast.LENGTH_LONG).show()
+                    // 🌟 千万别在这里 recycle() 图片！否则会变白屏。
                 }
 
             } catch (e: Throwable) {
-                tvStatus.text = "测试失败：\n${e.message}"
+                // 🌟 增加弹窗报错，绝不静默失败
+                val errMsg = e.message ?: e.javaClass.simpleName
+                tvStatus.text = "测试失败：\n$errMsg"
+                Toast.makeText(this@MainActivity, "出错啦：$errMsg", Toast.LENGTH_LONG).show()
             } finally {
                 progressBar.visibility = android.view.View.GONE
                 checkReady()
@@ -185,3 +189,5 @@ class MainActivity : AppCompatActivity() {
         }
     }
 }
+
+ 
