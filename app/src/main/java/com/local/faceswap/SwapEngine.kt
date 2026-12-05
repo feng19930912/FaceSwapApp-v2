@@ -23,38 +23,31 @@ class SwapEngine(modelDir: String) {
     private var swapInputName = ""
     private var swapSourceName = ""
     
-    // 内存复用，绝不让 GC 触发导致卡顿
     private val size = 128
     private val plane = size * size
     private val pxArray = IntArray(plane)
     private val targetCHW = FloatArray(3 * plane)
-    private val swappedCHW = FloatArray(3 * plane) // 用于接收输出
+    private val swappedCHW = FloatArray(3 * plane)
     
-    // 使用 DirectBuffer 直接与底层 C++ 交互，零拷贝
     private val targetFb: FloatBuffer = ByteBuffer.allocateDirect(3 * plane * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
     private val sourceFb: FloatBuffer = ByteBuffer.allocateDirect(512 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
 
-    // 预创建 Tensor，只需初始化一次
     private val targetTensor: OnnxTensor
     private val sourceTensor: OnnxTensor
     
-    // 特征提取的复用数组
     private val arcPxArray = IntArray(112 * 112)
     private val arcCHW = FloatArray(3 * 112 * 112)
-    private val arcOutArr = FloatArray(512) // 用于接收特征输出
+    private val arcOutArr = FloatArray(512) 
     private val arcFb: FloatBuffer = ByteBuffer.allocateDirect(3 * 112 * 112 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
     private val arcTensor: OnnxTensor
 
     init {
-        // 核心：开启加速引擎
         val opt = OrtSession.SessionOptions()
         opt.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
         
-        // 尝试开启 NNAPI (高通骁龙 NPU 加速)
         try {
             opt.addNnapi()
         } catch (e: Throwable) {
-            // 如果失败，自动退回 XNNPACK (CPU 极限加速)
             try {
                 opt.addXnnpack(mapOf("intra_op_num_threads" to "4"))
             } catch (e2: Throwable) {
@@ -71,12 +64,10 @@ class SwapEngine(modelDir: String) {
             
         swapSession = env.createSession(swapFile.absolutePath, opt)
         
-        // 自动探测输入名
         val swapInputs = swapSession.inputNames.toList()
         swapInputName = swapInputs.firstOrNull { it.contains("target") } ?: swapInputs[1]
         swapSourceName = swapInputs.firstOrNull { it.contains("source") } ?: swapInputs[0]
 
-        // 提前建好 Tensor
         targetTensor = OnnxTensor.createTensor(env, targetFb, longArrayOf(1, 3, size.toLong(), size.toLong()))
         sourceTensor = OnnxTensor.createTensor(env, sourceFb, longArrayOf(1, 512))
         arcTensor = OnnxTensor.createTensor(env, arcFb, longArrayOf(1, 3, 112, 112))
@@ -88,7 +79,6 @@ class SwapEngine(modelDir: String) {
             val scaled = Bitmap.createScaledBitmap(bmp, 112, 112, true)
             scaled.getPixels(arcPxArray, 0, 112, 0, 0, 112, 112)
             
-            // 快速像素转换
             for (i in 0 until 112 * 112) {
                 val p = arcPxArray[i]
                 arcCHW[i] = (((p shr 16) and 0xFF) - 127.5f) / 127.5f
@@ -102,8 +92,9 @@ class SwapEngine(modelDir: String) {
             
             val result = arcSession.run(mapOf(arcSession.inputNames.first() to arcTensor))
             
-            // 🌟 修复点：直接用 Buffer 读，不要强转多维数组
-            result[0].floatBuffer.get(arcOutArr)
+            // 🌟 终极读取法：直接读底层 Buffer，不搞任何花里胡哨的强转
+            val outBuf = result[0].floatBuffer
+            outBuf.get(arcOutArr, 0, 512)
             
             var norm = 0f
             for (i in 0 until 512) { 
@@ -123,15 +114,12 @@ class SwapEngine(modelDir: String) {
         val r = min(cx, cy)
         val left = cx - r; val top = cy - r
         
-        // 复用 RectF
         val destRect = RectF(left.toFloat(), top.toFloat(), (cx+r).toFloat(), (cy+r).toFloat())
         
-        // 截取
         val cropped = Bitmap.createBitmap(targetBmp, left, top, r*2, r*2)
         val scaled = Bitmap.createScaledBitmap(cropped, size, size, true)
         scaled.getPixels(pxArray, 0, size, 0, 0, size, size)
         
-        // 快速预处理
         for (i in 0 until plane) {
             val p = pxArray[i]
             targetCHW[i] = ((p shr 16) and 0xFF) / 255f
@@ -149,8 +137,9 @@ class SwapEngine(modelDir: String) {
         
         val result = swapSession.run(mapOf(swapInputName to targetTensor, swapSourceName to sourceTensor))
         
-        // 🌟 修复点：这里也直接用 Buffer 读，解决报错的根源
-        result[0].floatBuffer.get(swappedCHW)
+        // 🌟 同理，直接读 Buffer
+        val outBuf = result[0].floatBuffer
+        outBuf.get(swappedCHW, 0, 3 * plane)
         
         for (i in 0 until plane) {
             val rC = (swappedCHW[i].coerceIn(0f, 1f) * 255).toInt()
