@@ -23,11 +23,12 @@ class SwapEngine(modelDir: String) {
     private var swapInputName = ""
     private var swapSourceName = ""
     
-    // 🌟 内存复用，绝不让 GC 触发导致卡顿
+    // 内存复用，绝不让 GC 触发导致卡顿
     private val size = 128
     private val plane = size * size
     private val pxArray = IntArray(plane)
     private val targetCHW = FloatArray(3 * plane)
+    private val swappedCHW = FloatArray(3 * plane) // 用于接收输出
     
     // 使用 DirectBuffer 直接与底层 C++ 交互，零拷贝
     private val targetFb: FloatBuffer = ByteBuffer.allocateDirect(3 * plane * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
@@ -40,11 +41,12 @@ class SwapEngine(modelDir: String) {
     // 特征提取的复用数组
     private val arcPxArray = IntArray(112 * 112)
     private val arcCHW = FloatArray(3 * 112 * 112)
+    private val arcOutArr = FloatArray(512) // 用于接收特征输出
     private val arcFb: FloatBuffer = ByteBuffer.allocateDirect(3 * 112 * 112 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
     private val arcTensor: OnnxTensor
 
     init {
-        // 🌟 核心：开启加速引擎
+        // 核心：开启加速引擎
         val opt = OrtSession.SessionOptions()
         opt.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
         
@@ -99,10 +101,15 @@ class SwapEngine(modelDir: String) {
             arcFb.flip()
             
             val result = arcSession.run(mapOf(arcSession.inputNames.first() to arcTensor))
-            @Suppress("UNCHECKED_CAST")
-            val outArr = (result[0].value as Array<Array<FloatArray>>)[0][0]
+            
+            // 🌟 修复点：直接用 Buffer 读，不要强转多维数组
+            result[0].floatBuffer.get(arcOutArr)
+            
             var norm = 0f
-            for (i in 0 until 512) { sum[i] += outArr[i]; norm += sum[i]*sum[i] }
+            for (i in 0 until 512) { 
+                sum[i] += arcOutArr[i]
+                norm += sum[i] * sum[i] 
+            }
             norm = sqrt(norm)
             for (i in 0 until 512) sum[i] /= norm
             result.close()
@@ -141,8 +148,9 @@ class SwapEngine(modelDir: String) {
         sourceFb.flip()
         
         val result = swapSession.run(mapOf(swapInputName to targetTensor, swapSourceName to sourceTensor))
-        @Suppress("UNCHECKED_CAST")
-        val swappedCHW = (result[0].value as Array<Array<FloatArray>>)[0]
+        
+        // 🌟 修复点：这里也直接用 Buffer 读，解决报错的根源
+        result[0].floatBuffer.get(swappedCHW)
         
         for (i in 0 until plane) {
             val rC = (swappedCHW[i].coerceIn(0f, 1f) * 255).toInt()
