@@ -1,9 +1,10 @@
 package com.local.faceswap
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
 import android.provider.MediaStore
-import android.provider.OpenableColumns
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -17,65 +18,52 @@ import java.io.FileOutputStream
 class MainActivity : AppCompatActivity() {
     private lateinit var tvStatus: TextView
     private lateinit var tvFaceCount: TextView
-    private lateinit var btnImport: Button
+    private lateinit var tvModelStatus: TextView
     private lateinit var btnSelectFace: Button
     private lateinit var btnSelectVideo: Button
     private lateinit var btnStart: Button
-    private lateinit var spinnerModels: Spinner
     private lateinit var ivResult: ImageView
 
     private var faceUris: List<Uri> = emptyList()
     private var videoUri: Uri? = null
-    private var availableSwapModels = listOf<String>()
-    
     private var engine: SwapEngine? = null
 
-    // 模型导入回调
-    private val pickModels = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
-        if (uris == null || uris.isEmpty()) return@registerForActivityResult
-        tvStatus.text = "正在导入模型..."
-        btnImport.isEnabled = false
-        
-        lifecycleScope.launch {
-            try {
-                withContext(Dispatchers.IO) {
-                    val destDir = File(filesDir, "models")
-                    if (!destDir.exists()) destDir.mkdirs()
-                    for (uri in uris) {
-                        val originalName = getFileName(uri) ?: "unknown.onnx"
-                        var targetName = originalName
-                        if (originalName.contains("det_10g", ignoreCase = true)) targetName = "det_10g.onnx"
-                        else if (originalName.contains("w600k", ignoreCase = true)) targetName = "w600k_r50.onnx"
-
-                        if (targetName.endsWith(".onnx", ignoreCase = true)) {
-                            contentResolver.openInputStream(uri)?.use { input ->
-                                FileOutputStream(File(destDir, targetName)).use { output ->
-                                    input.copyTo(output, 1 shl 20)
+    // 统一的导入逻辑
+    private fun setupImport(btnId: Int, targetName: String) {
+        findViewById<Button>(btnId).setOnClickListener {
+            val launcher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+                if (uri != null) {
+                    lifecycleScope.launch {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                val destDir = File(filesDir, "models")
+                                if (!destDir.exists()) destDir.mkdirs()
+                                contentResolver.openInputStream(uri)?.use { input ->
+                                    FileOutputStream(File(destDir, targetName)).use { output ->
+                                        input.copyTo(output)
+                                    }
                                 }
                             }
+                            updateModelStatus()
+                            Toast.makeText(this@MainActivity, "导入成功", Toast.LENGTH_SHORT).show()
+                        } catch (e: Throwable) {
+                            tvStatus.text = "导入失败：${e.message}"
                         }
                     }
                 }
-                refreshModelList()
-                tvStatus.text = "导入完成！请从上方下拉框选择换脸模型。"
-            } catch (e: Throwable) {
-                tvStatus.text = "导入出错：${e.message}"
-            } finally {
-                btnImport.isEnabled = true
             }
+            launcher.launch("*/*")
         }
     }
 
-    // 多选照片回调
     private val pickFace = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         if (!uris.isNullOrEmpty()) {
             faceUris = uris
-            tvFaceCount.text = "已选择 ${faceUris.size} 张人脸照片（用于特征融合）"
+            tvFaceCount.text = "已选择 ${faceUris.size} 张人脸照片"
             checkReady()
         }
     }
 
-    // 单选视频回调
     private val pickVideo = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
             videoUri = uri
@@ -90,18 +78,20 @@ class MainActivity : AppCompatActivity() {
         
         tvStatus = findViewById(R.id.tvStatus)
         tvFaceCount = findViewById(R.id.tvFaceCount)
-        btnImport = findViewById(R.id.btnImport)
+        tvModelStatus = findViewById(R.id.tvModelStatus)
         btnSelectFace = findViewById(R.id.btnSelectFace)
         btnSelectVideo = findViewById(R.id.btnSelectVideo)
         btnStart = findViewById(R.id.btnStart)
-        spinnerModels = findViewById(R.id.spinnerModels)
         ivResult = findViewById(R.id.ivResult)
 
-        btnImport.setOnClickListener { pickModels.launch("*/*") }
+        // 绑定三个导入按钮
+        setupImport(R.id.btnImportDet, "det_10g.onnx")
+        setupImport(R.id.btnImportArc, "w600k_r50.onnx")
+        setupImport(R.id.btnImportSwap, "inswapper_128_fp16.onnx")
+
         btnSelectFace.setOnClickListener { pickFace.launch("image/*") }
         btnSelectVideo.setOnClickListener { pickVideo.launch("video/*") }
         
-        // 🌟 这里就是点击测速的核心逻辑
         btnStart.setOnClickListener {
             btnStart.isEnabled = false
             tvStatus.text = "正在测试极速引擎...\n(首次加载可能需要几秒钟)"
@@ -113,21 +103,20 @@ class MainActivity : AppCompatActivity() {
                             engine = SwapEngine(File(filesDir, "models").absolutePath)
                         }
                         
-                        // 1. 提取照片特征
-                        val bitmaps = faceUris.map { 
-                            MediaStore.Images.Media.getBitmap(contentResolver, it) 
+                        // 安全读取：用 decodeStream 而不是 getBitmap 防止 OOM
+                        val bitmaps = faceUris.map { uri ->
+                            contentResolver.openInputStream(uri)?.use {
+                                BitmapFactory.decodeStream(it)
+                            } ?: throw Exception("无法读取照片")
                         }
                         val avgFeature = engine!!.getAvgFaceFeature(bitmaps)
 
-                        // 2. 提取视频第一帧
                         val retriever = android.media.MediaMetadataRetriever()
                         retriever.setDataSource(this@MainActivity, videoUri)
                         val firstFrame = retriever.getFrameAtTime(0) ?: throw Exception("无法读取视频帧")
                         retriever.release()
 
-                        // 3. 测速逻辑：预热 1 次，然后跑 5 次看平均速度
-                        var resultBmp: android.graphics.Bitmap? = null
-                        
+                        var resultBmp: Bitmap? = null
                         val startMs = System.currentTimeMillis()
                         val loopCount = 5
                         for (i in 0 until loopCount) {
@@ -138,85 +127,45 @@ class MainActivity : AppCompatActivity() {
                         val avgMs = (endMs - startMs) / loopCount.toFloat()
                         val fps = if (avgMs > 0) (1000 / avgMs).toInt() else 0
 
-                        // 4. 更新 UI
                         withContext(Dispatchers.Main) {
                             ivResult.setImageBitmap(resultBmp)
                             tvStatus.text = "🔥 硬件加速已开启！\n\n" +
                                             "单次换脸耗时：${avgMs.toInt()} 毫秒\n" +
-                                            "理论帧率：$fps 帧/秒 (FPS)\n\n" +
-                                            "（若使用视频处理，可能受限于解码速度，帧率会有折损）"
+                                            "理论帧率：$fps 帧/秒 (FPS)\n\n"
                         }
                     }
                 } catch (e: Throwable) {
-                    tvStatus.text = "测试失败：${e.message}"
+                    // 🌟 重点：把错误日志打印到底，绝不报 null
+                    tvStatus.text = "测试失败：\n${e.stackTraceToString()}"
                 } finally {
                     btnStart.isEnabled = true
                 }
             }
         }
 
-        refreshModelList()
+        updateModelStatus()
     }
 
-    private fun refreshModelList() {
+    private fun updateModelStatus() {
         val destDir = File(filesDir, "models")
-        val files = destDir.listFiles { _, name -> name.endsWith(".onnx", ignoreCase = true) } ?: emptyArray()
-        
-        val hasDet = files.any { it.name == "det_10g.onnx" }
-        val hasArc = files.any { it.name == "w600k_r50.onnx" }
-        
-        availableSwapModels = files.filter { 
-            it.name != "det_10g.onnx" && it.name != "w600k_r50.onnx" 
-                }.map { it.name }
-        
-        if (availableSwapModels.isNotEmpty()) {
-            spinnerModels.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, availableSwapModels)
-        }
+        val det = File(destDir, "det_10g.onnx").exists()
+        val arc = File(destDir, "w600k_r50.onnx").exists()
+        val swp = File(destDir, "inswapper_128_fp16.onnx").exists()
 
-        val ready = hasDet && hasArc && availableSwapModels.isNotEmpty()
-        if (ready) {
-            btnSelectFace.isEnabled = true
-            btnSelectVideo.isEnabled = true
-            checkReady()
-        } else {
-            btnSelectFace.isEnabled = false
-            btnSelectVideo.isEnabled = false
-            btnStart.isEnabled = false
-            if (files.isNotEmpty()) tvStatus.text = "模型不全：还需要检测(det_10g)和特征(w600k)模型。"
-        }
+        tvModelStatus.text = "当前模型仓库：\n" +
+                "检测模型: ${if (det) "✅ 已导入" else "❌ 缺失"}\n" +
+                "特征模型: ${if (arc) "✅ 已导入" else "❌ 缺失"}\n" +
+                "换脸模型: ${if (swp) "✅ 已导入" else "❌ 缺失"}"
+
+        val ready = det && arc && swp
+        btnSelectFace.isEnabled = ready
+        btnSelectVideo.isEnabled = ready
+        checkReady()
     }
 
     private fun checkReady() {
-        val modelsReady = availableSwapModels.isNotEmpty()
-        if (modelsReady && faceUris.isNotEmpty() && videoUri != null) {
+        if (faceUris.isNotEmpty() && videoUri != null) {
             btnStart.isEnabled = true
-            tvStatus.text = "准备就绪！点“开始换脸”测试速度。"
-        } else if (modelsReady && faceUris.isNotEmpty()) {
-            tvStatus.text = "已选 ${faceUris.size} 张人脸，请选择目标视频。"
-        } else if (modelsReady && videoUri != null) {
-            tvStatus.text = "已选视频，请选择人脸照片。"
         }
-    }
-
-    private fun getFileName(uri: Uri): String? {
-        var result: String? = null
-        if (uri.scheme == "content") {
-            val cursor = contentResolver.query(uri, null, null, null, null)
-            try {
-                if (cursor != null && cursor.moveToFirst()) {
-                    val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (index != -1) result = cursor.getString(index)
-                }
-            } finally {
-                cursor?.close()
-            }
-        }
-        if (result == null) {
-            result = uri.path
-            val cut = result?.lastIndexOf('/') ?: -1
-            if (cut != -1) result = result?.substring(cut + 1)
-        }
-        return result
     }
 }
-        
