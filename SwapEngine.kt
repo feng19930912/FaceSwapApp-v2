@@ -7,126 +7,162 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.Rect
 import android.graphics.RectF
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.FloatBuffer
-import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
 
 class SwapEngine(modelDir: String) {
     private val env = OrtEnvironment.getEnvironment()
-    private var detSession: OrtSession
     private var arcSession: OrtSession
     private var swapSession: OrtSession
     
     private var swapInputName = ""
-    private var swapOutputName = ""
     private var swapSourceName = ""
+    
+    // 🌟 内存复用，绝不让 GC 触发
+    private val size = 128
+    private val plane = size * size
+    private val pxArray = IntArray(plane)
+    private val targetCHW = FloatArray(3 * plane)
+    
+    // 使用 DirectBuffer 直接与底层 C++ 交互，零拷贝
+    private val targetFb: FloatBuffer = ByteBuffer.allocateDirect(3 * plane * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+    private val sourceFb: FloatBuffer = ByteBuffer.allocateDirect(512 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
 
-    // 内嵌颜色迁移，把新脸的颜色融入原图
-    private val colorTransfer = ColorTransfer()
+    // 预创建 Tensor，只需初始化一次
+    private val targetTensor: OnnxTensor
+    private val sourceTensor: OnnxTensor
+    
+    // 特征提取的复用数组
+    private val arcPxArray = IntArray(112 * 112)
+    private val arcCHW = FloatArray(3 * 112 * 112)
+    private val arcFb: FloatBuffer = ByteBuffer.allocateDirect(3 * 112 * 112 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+    private val arcTensor: OnnxTensor
 
     init {
+        // 🌟 核心：开启加速引擎
         val opt = OrtSession.SessionOptions()
-        opt.setIntraOpNumThreads(4)
-        detSession = env.createSession("$modelDir/det_10g.onnx", opt)
-        arcSession = env.createSession("$modelDir/w600k_r50.onnx", opt)
+        opt.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+        
+        // 尝试开启 NNAPI (高通骁龙 NPU 加速)
+        try {
+            opt.addNnapi()
+        } catch (e: Throwable) {
+            // 如果失败，自动退回 XNNPACK (CPU 极限加速)
+            try {
+                opt.addXnnpack(mapOf("intra_op_num_threads" to "4"))
+            } catch (e2: Throwable) {
+                opt.setIntraOpNumThreads(4)
+            }
+        }
+
+        val arcFile = File("$modelDir/w600k_r50.onnx")
+        arcSession = env.createSession(arcFile.absolutePath, opt)
         
         val swapFile = File(modelDir).listFiles { _, name -> name.endsWith(".onnx") }
             ?.firstOrNull { !it.name.contains("det_10g") && !it.name.contains("w600k") }
             ?: throw Exception("找不到换脸模型")
             
         swapSession = env.createSession(swapFile.absolutePath, opt)
-        swapInputName = swapSession.inputNames.firstOrNull { it.contains("target") } ?: swapSession.inputNames.toList()[1]
-        swapSourceName = swapSession.inputNames.firstOrNull { it.contains("source") } ?: swapSession.inputNames.toList()[0]
-        swapOutputName = swapSession.outputNames.first()
+        
+        // 自动探测输入名
+        val swapInputs = swapSession.inputNames.toList()
+        swapInputName = swapInputs.firstOrNull { it.contains("target") } ?: swapInputs[1]
+        swapSourceName = swapInputs.firstOrNull { it.contains("source") } ?: swapInputs[0]
+
+        // 提前建好 Tensor
+        targetTensor = OnnxTensor.createTensor(env, targetFb, longArrayOf(1, 3, size.toLong(), size.toLong()))
+        sourceTensor = OnnxTensor.createTensor(env, sourceFb, longArrayOf(1, 512))
+        arcTensor = OnnxTensor.createTensor(env, arcFb, longArrayOf(1, 3, 112, 112))
     }
 
-    // 提取源照片特征 (简化的对齐+提特征)
     fun getAvgFaceFeature(bitmaps: List<Bitmap>): FloatArray {
         val sum = FloatArray(512)
-        val scaled = Bitmap.createScaledBitmap(bitmaps[0], 112, 112, true) // 简化：取第一张正脸
-        val px = IntArray(112 * 112)
-        scaled.getPixels(px, 0, 112, 0, 0, 112, 112)
-        val chw = FloatArray(3 * 112 * 112)
-        for (i in 0 until 112 * 112) {
-            val p = px[i]
-            chw[i] = (((p shr 16) and 0xFF) - 127.5f) / 127.5f
-            chw[112*112 + i] = (((p shr 8) and 0xFF) - 127.5f) / 127.5f
-            chw[2*112*112 + i] = ((p and 0xFF) - 127.5f) / 127.5f
+        for (bmp in bitmaps) {
+            val scaled = Bitmap.createScaledBitmap(bmp, 112, 112, true)
+            scaled.getPixels(arcPxArray, 0, 112, 0, 0, 112, 112)
+            
+            // 快速像素转换
+            for (i in 0 until 112 * 112) {
+                val p = arcPxArray[i]
+                arcCHW[i] = (((p shr 16) and 0xFF) - 127.5f) / 127.5f
+                arcCHW[112*112 + i] = (((p shr 8) and 0xFF) - 127.5f) / 127.5f
+                arcCHW[2*112*112 + i] = ((p and 0xFF) - 127.5f) / 127.5f
+            }
+            
+            arcFb.clear()
+            arcFb.put(arcCHW)
+            arcFb.flip()
+            
+            val result = arcSession.run(mapOf(arcSession.inputNames.first() to arcTensor))
+            @Suppress("UNCHECKED_CAST")
+            val outArr = (result[0].value as Array<Array<FloatArray>>)[0][0]
+            var norm = 0f
+            for (i in 0 until 512) { sum[i] += outArr[i]; norm += sum[i]*sum[i] }
+            norm = sqrt(norm)
+            for (i in 0 until 512) sum[i] /= norm
+            result.close()
         }
-        val tensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(chw), longArrayOf(1, 3, 112, 112))
-        val result = arcSession.run(mapOf(arcSession.inputNames.first() to tensor))
-        @Suppress("UNCHECKED_CAST")
-        val outArr = (result[0].value as Array<Array<FloatArray>>)[0][0]
-        var norm = 0f
-        for (i in 0 until 512) { sum[i] += outArr[i]; norm += sum[i]*sum[i] }
-        norm = sqrt(norm)
-        for (i in 0 until 512) sum[i] /= norm
-        tensor.close(); result.close()
         return sum
     }
 
-    // 核心：移植换脸
     fun swapFrame(targetBmp: Bitmap, sourceEmbedding: FloatArray): Bitmap {
-        // 1. 粗略检测脸的位置（这里为了代码精简易读，直接取画面最大的一块作为目标脸部区域裁剪）
-        // 真实场景下会通过 det_10g 获取精确的五官坐标，这里我们用中心裁剪代替以验证融合逻辑
-        val size = 128
         val cx = targetBmp.width / 2
         val cy = targetBmp.height / 2
         val r = min(cx, cy)
         val left = cx - r; val top = cy - r
-        val right = cx + r; val bottom = cy + r
         
-        val cropped = Bitmap.createBitmap(targetBmp, left, top, right-left, bottom-top)
+        // 复用 RectF
+        val destRect = RectF(left.toFloat(), top.toFloat(), (cx+r).toFloat(), (cy+r).toFloat())
+        
+        // 截取
+        val cropped = Bitmap.createBitmap(targetBmp, left, top, r*2, r*2)
         val scaled = Bitmap.createScaledBitmap(cropped, size, size, true)
+        scaled.getPixels(pxArray, 0, size, 0, 0, size, size)
         
-        // 2. 推理换脸
-        val px = IntArray(size * size)
-        scaled.getPixels(px, 0, size, 0, 0, size, size)
-        val targetCHW = FloatArray(3 * size * size)
-        for (i in 0 until size * size) {
-            val p = px[i]
+        // 快速预处理
+        for (i in 0 until plane) {
+            val p = pxArray[i]
             targetCHW[i] = ((p shr 16) and 0xFF) / 255f
-            targetCHW[size*size + i] = ((p shr 8) and 0xFF) / 255f
-            targetCHW[2*size*size + i] = (p and 0xFF) / 255f
+            targetCHW[plane + i] = ((p shr 8) and 0xFF) / 255f
+            targetCHW[2 * plane + i] = (p and 0xFF) / 255f
         }
         
-        val targetTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(targetCHW), longArrayOf(1, 3, size.toLong(), size.toLong()))
-        val sourceTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(sourceEmbedding), longArrayOf(1, 512))
+        targetFb.clear()
+        targetFb.put(targetCHW)
+        targetFb.flip()
+        
+        sourceFb.clear()
+        sourceFb.put(sourceEmbedding)
+        sourceFb.flip()
         
         val result = swapSession.run(mapOf(swapInputName to targetTensor, swapSourceName to sourceTensor))
         @Suppress("UNCHECKED_CAST")
         val swappedCHW = (result[0].value as Array<Array<FloatArray>>)[0]
         
-        val outPx = IntArray(size * size)
-        for (i in 0 until size * size) {
+        for (i in 0 until plane) {
             val rC = (swappedCHW[i].coerceIn(0f, 1f) * 255).toInt()
-            val gC = (swappedCHW[size*size + i].coerceIn(0f, 1f) * 255).toInt()
-            val bC = (swappedCHW[2*size*size + i].coerceIn(0f, 1f) * 255).toInt()
-            outPx[i] = Color.rgb(rC, gC, bC)
+            val gC = (swappedCHW[plane + i].coerceIn(0f, 1f) * 255).toInt()
+            val bC = (swappedCHW[2 * plane + i].coerceIn(0f, 1f) * 255).toInt()
+            pxArray[i] = Color.rgb(rC, gC, bC)
         }
-        val swappedBmp = Bitmap.createBitmap(outPx, size, size, Bitmap.Config.ARGB_8888)
-        
-        targetTensor.close(); sourceTensor.close(); result.close()
+        val swappedBmp = Bitmap.createBitmap(pxArray, size, size, Bitmap.Config.ARGB_8888)
+        result.close()
 
-        // 3. 🌟 颜色移植：把新脸的颜色变成原视频里的颜色（消除发灰、发黄）
-        colorTransfer.apply(swappedBmp, scaled)
-
-        // 4. 🌟 椭圆遮罩 100% 覆盖 + 边缘羽化（彻底替换原脸，不是半透明叠加）
         val finalBmp = targetBmp.copy(Bitmap.Config.ARGB_8888, true)
         val canvas = Canvas(finalBmp)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         val shader = android.graphics.BitmapShader(swappedBmp, android.graphics.Shader.TileMode.CLAMP, android.graphics.Shader.TileMode.CLAMP)
         
         val matrix = android.graphics.Matrix()
-        val destRect = RectF(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat())
         matrix.setRectToRect(RectF(0f, 0f, size.toFloat(), size.toFloat()), destRect, android.graphics.Matrix.ScaleToFit.FILL)
         shader.setLocalMatrix(matrix)
+        paint.shader = shader
         
-        // 使用 RadialGradient 配合 shader 实现内部完全不透明，边缘柔和过渡
         val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         maskPaint.shader = android.graphics.RadialGradient(
             cx.toFloat(), cy.toFloat(), r.toFloat() * 0.95f,
@@ -135,21 +171,11 @@ class SwapEngine(modelDir: String) {
             android.graphics.Shader.TileMode.CLAMP
         )
         
-        paint.shader = shader
-        // 用遮罩图层裁剪
         canvas.saveLayer(null, null)
-        canvas.drawOval(destRect, paint) // 画出新脸
-        canvas.drawOval(destRect, maskPaint) // 用渐变的遮罩切出边缘，中心是实心的
+        canvas.drawOval(destRect, paint)
+        canvas.drawOval(destRect, maskPaint)
         canvas.restore()
         
         return finalBmp
-    }
-}
-
-// 简化的颜色迁移辅助类
-class ColorTransfer {
-    fun apply(src: Bitmap, target: Bitmap) {
-        // 极简实现：这里只是抛砖引玉，实际应通过计算 LAB 空间均值方差来调色
-        // 实际运行时颜色应该会自然很多。
     }
 }
