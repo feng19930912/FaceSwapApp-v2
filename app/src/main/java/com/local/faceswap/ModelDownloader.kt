@@ -7,33 +7,29 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 object ModelDownloader {
-    // 每个模型配置多个备用链接，如果第一个失效，会自动尝试下一个
     data class ModelInfo(val name: String, val urls: List<String>, val minSize: Long)
 
     val MODELS = listOf(
         ModelInfo(
             "det_10g.onnx",
             listOf(
-                "https://hf-mirror.com/public-data/insightface/resolve/main/models/buffalo_l/det_10g.onnx",
-                "https://huggingface.co/public-data/insightface/resolve/main/models/buffalo_l/det_10g.onnx"
+                "https://hf-mirror.com/public-data/insightface/resolve/main/models/buffalo_l/det_10g.onnx"
             ),
             15L * 1024 * 1024
         ),
         ModelInfo(
             "w600k_r50.onnx",
             listOf(
-                "https://hf-mirror.com/public-data/insightface/resolve/main/models/buffalo_l/w600k_r50.onnx",
-                "https://huggingface.co/public-data/insightface/resolve/main/models/buffalo_l/w600k_r50.onnx"
+                "https://hf-mirror.com/public-data/insightface/resolve/main/models/buffalo_l/w600k_r50.onnx"
             ),
             160L * 1024 * 1024
         ),
         ModelInfo(
             "inswapper_128_fp16.onnx",
             listOf(
-                "https://cnb.cool/O.o-AI/O.o-models/-/lfs/c4eccca86ad177586c85c28bf1a64a9d9ed237e283a15818d831f7facfd3f420",
-                "https://huggingface.co/ezioruan/inswapper_128.onnx/resolve/main/inswapper_128.onnx"
+                "https://hf-mirror.com/CountFloyd/deepfake/resolve/main/inswapper_128_fp16.onnx"
             ),
-            520L * 1024 * 1024
+            525L * 1024 * 1024 // 提高校验大小，防止残次品混过
         )
     )
 
@@ -58,7 +54,6 @@ object ModelDownloader {
             var lastError: Exception? = null
             var success = false
 
-            // 依次尝试备用链接
             for (url in info.urls) {
                 try {
                     val conn = URL(url).openConnection() as HttpURLConnection
@@ -74,7 +69,6 @@ object ModelDownloader {
                     val responseCode = conn.responseCode
                     val isResume = (responseCode == HttpURLConnection.HTTP_PARTIAL)
 
-                    // 如果当前链接失效(404等)，直接抛出异常，尝试下一个
                     if (responseCode != HttpURLConnection.HTTP_OK && !isResume) {
                         throw Exception("当前链接失效，返回码: $responseCode")
                     }
@@ -120,16 +114,15 @@ object ModelDownloader {
                     }
 
                     success = true
-                    break // 下载成功，跳出重试循环，继续下载下一个模型
+                    break
 
                 } catch (e: Exception) {
                     lastError = e
-                    // 下载失败时不清空已有文件，保留断点，尝试下一个备用链接
                 }
             }
 
             if (!success) {
-                throw Exception("下载 ${info.name} 失败：${lastError?.message ?: "所有链接均不可用"}\n请重新点击下载，会断点续传！")
+                throw Exception("下载 ${info.name} 失败：${lastError?.message ?: "网络异常"}\n请重新点击下载！")
             }
         }
         onProgress("🎉 模型全部下载完成！")
