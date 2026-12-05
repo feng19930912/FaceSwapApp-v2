@@ -48,8 +48,6 @@ class SwapEngine(modelDir: String) {
     init {
         try {
             val opt = OrtSession.SessionOptions()
-            // 🌟 去掉所有花里胡哨的加速，只用最基础的 4 线程 CPU。
-            // 如果这还跑不了，说明你下的模型在手机上绝对跑不了。
             opt.setIntraOpNumThreads(4)
             opt.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
 
@@ -155,8 +153,7 @@ class SwapEngine(modelDir: String) {
         val result = try {
             swapSession.run(mapOf(swapInputName to targetTensor, swapSourceName to sourceTensor))
         } catch (e: Throwable) {
-            // 这是最容易报错的地方，如果模型不支持，这里会抛出 IllegalStateException
-            throw Exception("换脸模型推理崩溃。提示：你可能下了一个不兼容手机的精简版模型，建议去下官方的 529MB 版本。异常：${e.message}", e)
+            throw Exception("换脸模型推理崩溃。异常：${e.message}", e)
         }
 
         try {
@@ -180,12 +177,14 @@ class SwapEngine(modelDir: String) {
             val bC = (swappedCHW[2 * plane + i].coerceIn(0f, 1f) * 255).toInt()
             pxArray[i] = Color.rgb(rC, gC, bC)
         }
+        
         val swappedBmp = Bitmap.createBitmap(pxArray, size, size, Bitmap.Config.ARGB_8888)
-        applyColorTransfer(swappedBmp, scaled)
+                // 🌟 修复：接收新生成的可变 Bitmap
+        val coloredBmp = applyColorTransfer(swappedBmp, scaled)
 
         val maskedFace = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val maskCanvas = Canvas(maskedFace)
-        maskCanvas.drawBitmap(swappedBmp, 0f, 0f, null)
+        maskCanvas.drawBitmap(coloredBmp, 0f, 0f, null)
         
         val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         maskPaint.xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
@@ -204,16 +203,19 @@ class SwapEngine(modelDir: String) {
         cropped.recycle()
         scaled.recycle()
         swappedBmp.recycle()
+        coloredBmp.recycle() // 回收新生成的调色图
         maskedFace.recycle()
 
         return finalBmp
     }
 
-    private fun applyColorTransfer(srcFace: Bitmap, targetFace: Bitmap) {
+    // 🌟 修复：不调用 setPixels，直接返回新建的 Bitmap
+    private fun applyColorTransfer(srcFace: Bitmap, targetFace: Bitmap): Bitmap {
         val srcPx = IntArray(size * size)
         val tarPx = IntArray(size * size)
         srcFace.getPixels(srcPx, 0, size, 0, 0, size, size)
         targetFace.getPixels(tarPx, 0, size, 0, 0, size, size)
+        
         var srcR = 0L; var srcG = 0L; var srcB = 0L
         var tarR = 0L; var tarG = 0L; var tarB = 0L
         for (i in 0 until size * size) {
@@ -228,12 +230,14 @@ class SwapEngine(modelDir: String) {
         val dR = ((tarR - srcR) / count).toInt()
         val dG = ((tarG - srcG) / count).toInt()
         val dB = ((tarB - srcB) / count).toInt()
+        
+        val outPx = IntArray(size * size)
         for (i in 0 until size * size) {
             val r = (((srcPx[i] shr 16) and 0xFF) + dR).coerceIn(0, 255)
             val g = (((srcPx[i] shr 8) and 0xFF) + dG).coerceIn(0, 255)
             val b = ((srcPx[i] and 0xFF) + dB).coerceIn(0, 255)
-            srcPx[i] = Color.rgb(r, g, b)
+            outPx[i] = Color.rgb(r, g, b)
         }
-        srcFace.setPixels(srcPx, 0, size, 0, 0, size, size)
+        return Bitmap.createBitmap(outPx, size, size, Bitmap.Config.ARGB_8888)
     }
 }
