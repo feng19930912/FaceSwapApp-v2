@@ -46,36 +46,41 @@ class SwapEngine(modelDir: String) {
     private val arcTensor: OnnxTensor
 
     init {
-        val opt = OrtSession.SessionOptions()
-        opt.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
         try {
-            opt.addXnnpack(mapOf("intra_op_num_threads" to "4"))
-        } catch (e: Throwable) {
-            opt.setIntraOpNumThreads(4)
-        }
+            val opt = OrtSession.SessionOptions()
+            opt.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            try {
+                opt.addXnnpack(mapOf("intra_op_num_threads" to "4"))
+            } catch (e: Throwable) {
+                opt.setIntraOpNumThreads(4)
+            }
 
-        val arcFile = File("$modelDir/w600k_r50.onnx")
-        if (!arcFile.exists()) throw Exception("找不到特征模型 w600k_r50.onnx")
-        arcSession = env.createSession(arcFile.absolutePath, opt)
+            val arcFile = File("$modelDir/w600k_r50.onnx")
+            if (!arcFile.exists()) throw Exception("找不到特征模型 w600k_r50.onnx")
+            arcSession = env.createSession(arcFile.absolutePath, opt)
 
-        val swapFile = File(modelDir).listFiles { _, name -> name.endsWith(".onnx") }
-            ?.firstOrNull { !it.name.contains("det_10g") && !it.name.contains("w600k") }
-            ?: throw Exception("找不到换脸模型")
+            val swapFile = File(modelDir).listFiles { _, name -> name.endsWith(".onnx") }
+                ?.firstOrNull { !it.name.contains("det_10g") && !it.name.contains("w600k") }
+                ?: throw Exception("找不到换脸模型")
+                
+            if (!swapFile.exists()) throw Exception("换脸模型文件不存在")
+
+            swapSession = env.createSession(swapFile.absolutePath, opt)
+
+            // 🌟 严格匹配输入名，不搞瞎猜
+            val inputs = swapSession.inputNames.toList()
+            if (inputs.size < 2) throw Exception("换脸模型输入数量不足，不是标准的换脸模型")
             
-        if (!swapFile.exists()) throw Exception("换脸模型文件不存在")
+            swapInputName = inputs.find { it.contains("target", true) } ?: inputs[1]
+            swapSourceName = inputs.find { it.contains("source", true) } ?: inputs[0]
 
-        swapSession = env.createSession(swapFile.absolutePath, opt)
-
-        // 🌟 严格匹配输入名，不搞瞎猜
-        val inputs = swapSession.inputNames.toList()
-        if (inputs.size < 2) throw Exception("换脸模型输入数量不足，不是标准的换脸模型")
-        
-        swapInputName = inputs.first { it.contains("target", true) }
-        swapSourceName = inputs.first { it.contains("source", true) }
-
-        targetTensor = OnnxTensor.createTensor(env, targetFb, longArrayOf(1, 3, size.toLong(), size.toLong()))
-        sourceTensor = OnnxTensor.createTensor(env, sourceFb, longArrayOf(1, 512))
-        arcTensor = OnnxTensor.createTensor(env, arcFb, longArrayOf(1, 3, 112, 112))
+            targetTensor = OnnxTensor.createTensor(env, targetFb, longArrayOf(1, 3, size.toLong(), size.toLong()))
+            sourceTensor = OnnxTensor.createTensor(env, sourceFb, longArrayOf(1, 512))
+            arcTensor = OnnxTensor.createTensor(env, arcFb, longArrayOf(1, 3, 112, 112))
+        } catch (e: Throwable) {
+            // 把所有底层的初始化错误全部翻译出来
+            throw Exception("引擎初始化失败: ${e.message}", e)
+        }
     }
 
     fun getAvgFaceFeature(bitmaps: List<Bitmap>): FloatArray {
@@ -94,15 +99,20 @@ class SwapEngine(modelDir: String) {
             arcFb.put(arcCHW)
             arcFb.flip()
             
-            val result = arcSession.run(mapOf(arcSession.inputNames.first() to arcTensor))
+            val result = try {
+                arcSession.run(mapOf(arcSession.inputNames.first() to arcTensor))
+            } catch (e: Throwable) {
+                throw Exception("特征模型推理崩溃，文件损坏或格式不对: ${e.message}", e)
+            }
+
             try {
                 val output = result[0] as OnnxTensor
                 val outBuf = output.floatBuffer
                 outBuf.rewind()
                 outBuf.get(arcOutArr, 0, 512)
                 for (i in 0 until 512) sum[i] += arcOutArr[i]
-            } catch (e: Exception) {
-                throw Exception("特征提取失败，模型可能损坏: ${e.message}")
+            } catch (e: Throwable) {
+                throw Exception("提取特征数据失败: ${e.message}", e)
             } finally {
                 result.close()
             }
@@ -118,8 +128,9 @@ class SwapEngine(modelDir: String) {
     }
 
     fun swapFrame(targetBmp: Bitmap, sourceEmbedding: FloatArray): Bitmap {
+        if (targetBmp.isRecycled) throw Exception("视频画面已经被回收，无法处理")
         if (targetBmp.width < size || targetBmp.height < size) {
-            throw Exception("视频分辨率太小，无法进行对齐")
+            throw Exception("视频分辨率太小 (${targetBmp.width}x${targetBmp.height})，无法进行对齐")
         }
 
         val cx = targetBmp.width / 2
@@ -148,18 +159,23 @@ class SwapEngine(modelDir: String) {
         sourceFb.put(sourceEmbedding)
         sourceFb.flip()
 
-        val result = swapSession.run(mapOf(swapInputName to targetTensor, swapSourceName to sourceTensor))
+        val result = try {
+            swapSession.run(mapOf(swapInputName to targetTensor, swapSourceName to sourceTensor))
+        } catch (e: Throwable) {
+            throw Exception("换脸模型推理崩溃，请确保用的是标准 InSwapper 模型: ${e.message}", e)
+        }
+
         try {
             val output = result[0] as OnnxTensor
             val outBuf = output.floatBuffer
             outBuf.rewind()
             val requiredLen = 3 * plane
             if (outBuf.remaining() < requiredLen) {
-                throw Exception("换脸模型输出尺寸异常，长度不足！你可能导入了错误的模型文件。")
+                throw Exception("模型输出长度只有 ${outBuf.remaining()}，不足 128x128！你导入的绝对不是换脸模型。")
             }
             outBuf.get(swappedCHW, 0, requiredLen)
-        } catch (e: Exception) {
-            throw Exception("换脸推理失败，模型可能不兼容: ${e.message}")
+        } catch (e: Throwable) {
+            throw Exception("读取换脸结果失败: ${e.message}", e)
         } finally {
             result.close()
         }
