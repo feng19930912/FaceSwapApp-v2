@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.SystemClock
 import java.io.File
 import java.nio.ByteBuffer
+import java.util.concurrent.Executors
 import kotlin.math.max
 import kotlin.math.min
 
@@ -21,13 +22,10 @@ class CancelToken {
 
 class VideoProgress(val percent: Int, val frames: Int, val etaSeconds: Long)
 
-/**
- * 视频换脸：MediaCodec 解码 -> 逐帧换脸 -> MediaCodec 编码(H.264) -> MediaMuxer 封装。
- * 原视频的音轨原样复制。解码/编码都走 YUV420 内存缓冲，不依赖 OpenGL。
- */
 object VideoSwapProcessor {
     private const val TIMEOUT_US = 10_000L
-    private const val MAX_LONG_SIDE = 720
+    private const val MAX_LONG_SIDE = 360
+    private val conversionPool = Executors.newFixedThreadPool(4)
 
     private class YuvParams(val full: Boolean, val bt709: Boolean)
 
@@ -60,26 +58,28 @@ object VideoSwapProcessor {
                 else if (aTrack < 0 && mime.startsWith("audio/")) aTrack = i
             }
             if (vTrack < 0) throw IllegalStateException("这个文件里没有视频画面")
+
             extractor.selectTrack(vTrack)
             val vFormat = extractor.getTrackFormat(vTrack)
             val mime = vFormat.getString(MediaFormat.KEY_MIME)!!
-
             val srcW = vFormat.getInteger(MediaFormat.KEY_WIDTH)
             val srcH = vFormat.getInteger(MediaFormat.KEY_HEIGHT)
-            val rotation = if (vFormat.containsKey(MediaFormat.KEY_ROTATION)) vFormat.getInteger(MediaFormat.KEY_ROTATION) else 0
-            val durationUs = if (vFormat.containsKey(MediaFormat.KEY_DURATION)) vFormat.getLong(MediaFormat.KEY_DURATION) else 0L
+            val rotation = if (vFormat.containsKey(MediaFormat.KEY_ROTATION)) {
+                vFormat.getInteger(MediaFormat.KEY_ROTATION)
+            } else 0
+            val durationUs = if (vFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                vFormat.getLong(MediaFormat.KEY_DURATION)
+            } else 0L
             val srcFps = readFps(vFormat)
             val outFps = if (fpsCap > 0) min(fpsCap, srcFps) else srcFps
             val stepUs = 1_000_000L / max(1, outFps)
 
-            // 转正后的尺寸；太大的视频缩到长边 720 以内，限制逐帧像素缓冲的内存占用。
             val upW = if (rotation == 90 || rotation == 270) srcH else srcW
             val upH = if (rotation == 90 || rotation == 270) srcW else srcH
             val scale = min(1f, MAX_LONG_SIDE.toFloat() / max(upW, upH))
             val outW = max(2, ((upW * scale).toInt() / 2) * 2)
             val outH = max(2, ((upH * scale).toInt() / 2) * 2)
 
-            // ---- 解码器：输出 YUV420 内存缓冲 ----
             vFormat.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
             val dec = MediaCodec.createDecoderByType(mime)
             decoder = dec
@@ -87,7 +87,6 @@ object VideoSwapProcessor {
             dec.start()
             var decParams = paramsOf(vFormat, srcH)
 
-            // ---- 编码器：H.264，输入 YUV420 内存缓冲 ----
             val encBt709 = outH >= 720
             val bitrate = (outW.toLong() * outH * outFps * 0.15).toInt().coerceIn(2_000_000, 25_000_000)
             val encFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, outW, outH).apply {
@@ -115,11 +114,11 @@ object VideoSwapProcessor {
                 ae.selectTrack(aTrack)
                 audioExtractor = ae
             }
+
             var videoTrackIdx = -1
             var audioTrackIdx = -1
             val encInfo = MediaCodec.BufferInfo()
 
-            // 取出编码器已经产出的数据写进 mp4；返回是否已到结尾
             fun drainEncoder(timeoutUs: Long): Boolean {
                 while (true) {
                     val idx = enc.dequeueOutputBuffer(encInfo, timeoutUs)
@@ -130,7 +129,7 @@ object VideoSwapProcessor {
                         if (ae != null) {
                             audioTrackIdx = try {
                                 mux.addTrack(ae.getTrackFormat(aTrack))
-                            } catch (e: Exception) {
+                            } catch (_: Exception) {
                                 -1
                             }
                         }
@@ -162,7 +161,6 @@ object VideoSwapProcessor {
                 enc.queueInputBuffer(inIdx, 0, outW * outH * 3 / 2, ptsUs, 0)
             }
 
-            // ---- 主循环 ----
             val tracker = VideoTracker()
             val info = MediaCodec.BufferInfo()
             var inputDone = false
@@ -178,8 +176,8 @@ object VideoSwapProcessor {
                 if (!inputDone) {
                     val inIdx = dec.dequeueInputBuffer(TIMEOUT_US)
                     if (inIdx >= 0) {
-                        val ib = dec.getInputBuffer(inIdx)!!
-                        val n = extractor.readSampleData(ib, 0)
+                        val input = dec.getInputBuffer(inIdx)!!
+                        val n = extractor.readSampleData(input, 0)
                         if (n < 0) {
                             dec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             inputDone = true
@@ -204,16 +202,23 @@ object VideoSwapProcessor {
 
                             val image = dec.getOutputImage(outIdx)
                             if (image != null) {
-                                val frame = imageToFrame(image, rotation, srcW, srcH, outW, outH, decParams)
-                                image.close()
+                                val frame = try {
+                                    imageToFrame(image, rotation, srcW, srcH, outW, outH, decParams)
+                                } finally {
+                                    image.close()
+                                }
                                 val swapped = engine.swapVideoFrame(frame, source, allFaces, tracker)
                                 encodeFrame(swapped, pts)
                                 lastPts = pts
                                 processed++
 
-                                val ratio = if (durationUs > 0) (pts.toDouble() / durationUs).coerceIn(0.0, 1.0) else 0.0
+                                val ratio = if (durationUs > 0) {
+                                    (pts.toDouble() / durationUs).coerceIn(0.0, 1.0)
+                                } else 0.0
                                 val elapsed = (SystemClock.elapsedRealtime() - t0) / 1000.0
-                                val eta = if (ratio > 0.01) (elapsed * (1 - ratio) / ratio).toLong() else -1L
+                                val eta = if (ratio > 0.01) {
+                                    (elapsed * (1 - ratio) / ratio).toLong()
+                                } else -1L
                                 onProgress(VideoProgress((ratio * 100).toInt(), processed, eta))
                             }
                         }
@@ -225,20 +230,19 @@ object VideoSwapProcessor {
 
             if (processed == 0) throw IllegalStateException("没有读到可处理的视频画面")
 
-            // 通知编码器结束并取完剩余数据
             var inIdx = -1
             while (inIdx < 0) {
                 inIdx = enc.dequeueInputBuffer(TIMEOUT_US)
                 drainEncoder(0)
             }
             enc.queueInputBuffer(inIdx, 0, 0, lastPts, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+
             var encDone = false
             while (!encDone) {
                 if (cancel.cancelled) throw IllegalStateException("已取消")
                 encDone = drainEncoder(TIMEOUT_US)
             }
 
-            // 音轨原样复制
             val ae = audioExtractor
             if (muxerStarted && ae != null && audioTrackIdx >= 0) {
                 val buf = ByteBuffer.allocate(1 shl 20)
@@ -246,7 +250,9 @@ object VideoSwapProcessor {
                 while (true) {
                     val size = ae.readSampleData(buf, 0)
                     if (size < 0) break
-                    val flags = if (ae.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                    val flags = if (ae.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) {
+                        MediaCodec.BUFFER_FLAG_KEY_FRAME
+                    } else 0
                     ainfo.set(0, size, ae.sampleTime, flags)
                     mux.writeSampleData(audioTrackIdx, buf, ainfo)
                     ae.advance()
@@ -273,32 +279,35 @@ object VideoSwapProcessor {
 
     private fun readFps(f: MediaFormat): Int {
         if (!f.containsKey(MediaFormat.KEY_FRAME_RATE)) return 30
-        val v = try {
+        val value = try {
             f.getInteger(MediaFormat.KEY_FRAME_RATE)
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             try {
                 f.getFloat(MediaFormat.KEY_FRAME_RATE).toInt()
-            } catch (e2: Exception) {
+            } catch (_: Exception) {
                 30
             }
         }
-        return v.coerceIn(1, 60)
+        return value.coerceIn(1, 60)
     }
 
     private fun paramsOf(f: MediaFormat, height: Int): YuvParams {
-        val std = if (f.containsKey(MediaFormat.KEY_COLOR_STANDARD)) f.getInteger(MediaFormat.KEY_COLOR_STANDARD) else -1
+        val std = if (f.containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
+            f.getInteger(MediaFormat.KEY_COLOR_STANDARD)
+        } else -1
         val bt709 = when (std) {
-            MediaFormat.COLOR_STANDARD_BT709 -> true
+            MediaFormat.COLOR_STANDARD_BT709,
             MediaFormat.COLOR_STANDARD_BT2020 -> true
-            MediaFormat.COLOR_STANDARD_BT601_PAL -> false
+            MediaFormat.COLOR_STANDARD_BT601_PAL,
             MediaFormat.COLOR_STANDARD_BT601_NTSC -> false
             else -> height >= 720
         }
-        val range = if (f.containsKey(MediaFormat.KEY_COLOR_RANGE)) f.getInteger(MediaFormat.KEY_COLOR_RANGE) else -1
+        val range = if (f.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+            f.getInteger(MediaFormat.KEY_COLOR_RANGE)
+        } else -1
         return YuvParams(range == MediaFormat.COLOR_RANGE_FULL, bt709)
     }
 
-    /** 解码得到的 YUV420 图像 -> 转正、缩放后的 ARGB Frame。 */
     private fun imageToFrame(
         image: Image,
         rotation: Int,
@@ -309,8 +318,9 @@ object VideoSwapProcessor {
         p: YuvParams
     ): Frame {
         if (image.format != android.graphics.ImageFormat.YUV_420_888) {
-            throw IllegalStateException("暂不支持这种视频格式（10-bit/HDR 视频，像素格式 ${image.format}），请换普通 8-bit 视频")
+            throw IllegalStateException("暂不支持这种视频格式（10-bit/HDR 视频，像素格式 ${image.format}）")
         }
+
         val crop = image.cropRect
         val yPlane = image.planes[0]
         val uPlane = image.planes[1]
@@ -329,50 +339,65 @@ object VideoSwapProcessor {
 
         val yScale = if (p.full) 1f else 1.164383f
         val yOff = if (p.full) 0 else 16
+
         val rv: Float
         val gu: Float
         val gv: Float
         val bu: Float
         if (p.bt709) {
-            if (p.full) { rv = 1.5748f; gu = 0.1873f; gv = 0.4681f; bu = 1.8556f }
-            else { rv = 1.792741f; gu = 0.213249f; gv = 0.532909f; bu = 2.112402f }
+            if (p.full) {
+                rv = 1.5748f; gu = 0.1873f; gv = 0.4681f; bu = 1.8556f
+            } else {
+                rv = 1.792741f; gu = 0.213249f; gv = 0.532909f; bu = 2.112402f
+            }
         } else {
-            if (p.full) { rv = 1.402f; gu = 0.344136f; gv = 0.714136f; bu = 1.772f }
-            else { rv = 1.596027f; gu = 0.391762f; gv = 0.812968f; bu = 2.017232f }
+            if (p.full) {
+                rv = 1.402f; gu = 0.344136f; gv = 0.714136f; bu = 1.772f
+            } else {
+                rv = 1.596027f; gu = 0.391762f; gv = 0.812968f; bu = 2.017232f
+            }
         }
 
         val px = IntArray(outW * outH)
-        var o = 0
-        for (oy in 0 until outH) {
-            val uy = (oy.toLong() * upH / outH).toInt()
-            for (ox in 0 until outW) {
-                val ux = (ox.toLong() * upW / outW).toInt()
-                val sx: Int
-                val sy: Int
-                when (rotation) {
-                    90 -> { sx = uy; sy = srcH - 1 - ux }
-                    180 -> { sx = srcW - 1 - ux; sy = srcH - 1 - uy }
-                    270 -> { sx = srcW - 1 - uy; sy = ux }
-                    else -> { sx = ux; sy = uy }
+        val futures = (0 until 4).map { worker ->
+            val y0 = (worker * outH) / 4
+            val y1 = ((worker + 1) * outH) / 4
+            conversionPool.submit {
+                for (oy in y0 until y1) {
+                    val uy = (oy.toLong() * upH / outH).toInt()
+                    var offset = oy * outW
+                    for (ox in 0 until outW) {
+                        val ux = (ox.toLong() * upW / outW).toInt()
+                        val sx: Int
+                        val sy: Int
+                        when (rotation) {
+                            90 -> { sx = uy; sy = srcH - 1 - ux }
+                            180 -> { sx = srcW - 1 - ux; sy = srcH - 1 - uy }
+                            270 -> { sx = srcW - 1 - uy; sy = ux }
+                            else -> { sx = ux; sy = uy }
+                        }
+
+                        val cx = sx + crop.left
+                        val cy = sy + crop.top
+                        val yv = yBuf.get(cy * yRow + cx).toInt() and 0xFF
+                        val uvx = cx shr 1
+                        val uvy = cy shr 1
+                        val u = (uBuf.get(uvy * uRow + uvx * uPix).toInt() and 0xFF) - 128
+                        val v = (vBuf.get(uvy * vRow + uvx * vPix).toInt() and 0xFF) - 128
+                        val yy = (yv - yOff) * yScale
+
+                        val r = (yy + rv * v).toInt().coerceIn(0, 255)
+                        val g = (yy - gu * u - gv * v).toInt().coerceIn(0, 255)
+                        val b = (yy + bu * u).toInt().coerceIn(0, 255)
+                        px[offset++] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                    }
                 }
-                val cx = sx + crop.left
-                val cy = sy + crop.top
-                val yv = yBuf.get(cy * yRow + cx).toInt() and 0xFF
-                val uvx = cx shr 1
-                val uvy = cy shr 1
-                val u = (uBuf.get(uvy * uRow + uvx * uPix).toInt() and 0xFF) - 128
-                val v = (vBuf.get(uvy * vRow + uvx * vPix).toInt() and 0xFF) - 128
-                val yy = (yv - yOff) * yScale
-                val r = (yy + rv * v).toInt().coerceIn(0, 255)
-                val g = (yy - gu * u - gv * v).toInt().coerceIn(0, 255)
-                val b = (yy + bu * u).toInt().coerceIn(0, 255)
-                px[o++] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
             }
         }
+        futures.forEach { it.get() }
         return Frame(outW, outH, px)
     }
 
-    /** ARGB -> 编码器的 YUV420 输入缓冲（限幅范围）。w、h 必须是偶数。 */
     private fun fillEncoderInput(image: Image, px: IntArray, w: Int, h: Int, bt709: Boolean) {
         val yPlane = image.planes[0]
         val uPlane = image.planes[1]
@@ -399,37 +424,52 @@ object VideoSwapProcessor {
             kv = floatArrayOf(0.4392f, -0.3678f, -0.0714f)
         }
 
-        for (y in 0 until h) {
-            for (x in 0 until w) {
-                val p = px[y * w + x]
-                val r = (p shr 16) and 0xFF
-                val g = (p shr 8) and 0xFF
-                val b = p and 0xFF
-                val yv = 16f + ky[0] * r + ky[1] * g + ky[2] * b
-                yBuf.put(y * yRow + x, yv.toInt().coerceIn(16, 235).toByte())
-            }
-        }
-        for (cy in 0 until h / 2) {
-            for (cx in 0 until w / 2) {
-                var r = 0
-                var g = 0
-                var b = 0
-                for (dy in 0..1) {
-                    for (dx in 0..1) {
-                        val p = px[(cy * 2 + dy) * w + (cx * 2 + dx)]
-                        r += (p shr 16) and 0xFF
-                        g += (p shr 8) and 0xFF
-                        b += p and 0xFF
+        val futures = (0 until 4).map { worker ->
+            val y0 = (worker * h) / 4
+            val y1 = ((worker + 1) * h) / 4
+            conversionPool.submit {
+                for (y in y0 until y1) {
+                    for (x in 0 until w) {
+                        val pixel = px[y * w + x]
+                        val r = (pixel shr 16) and 0xFF
+                        val g = (pixel shr 8) and 0xFF
+                        val b = pixel and 0xFF
+                        val yv = 16f + ky[0] * r + ky[1] * g + ky[2] * b
+                        yBuf.put(y * yRow + x, yv.toInt().coerceIn(16, 235).toByte())
                     }
                 }
-                val rf = r / 4f
-                val gf = g / 4f
-                val bf = b / 4f
-                val uv = 128f + ku[0] * rf + ku[1] * gf + ku[2] * bf
-                val vv = 128f + kv[0] * rf + kv[1] * gf + kv[2] * bf
-                uBuf.put(cy * uRow + cx * uPix, uv.toInt().coerceIn(16, 240).toByte())
-                vBuf.put(cy * vRow + cx * vPix, vv.toInt().coerceIn(16, 240).toByte())
             }
         }
+        futures.forEach { it.get() }
+
+        val chromaWorkers = (0 until 4).map { worker ->
+            val cy0 = (worker * (h / 2)) / 4
+            val cy1 = ((worker + 1) * (h / 2)) / 4
+            conversionPool.submit {
+                for (cy in cy0 until cy1) {
+                    for (cx in 0 until w / 2) {
+                        var r = 0
+                        var g = 0
+                        var b = 0
+                        for (dy in 0..1) {
+                            for (dx in 0..1) {
+                                val pixel = px[(cy * 2 + dy) * w + (cx * 2 + dx)]
+                                r += (pixel shr 16) and 0xFF
+                                g += (pixel shr 8) and 0xFF
+                                b += pixel and 0xFF
+                            }
+                        }
+                        val rf = r / 4f
+                        val gf = g / 4f
+                        val bf = b / 4f
+                        val uv = 128f + ku[0] * rf + ku[1] * gf + ku[2] * bf
+                        val vv = 128f + kv[0] * rf + kv[1] * gf + kv[2] * bf
+                        uBuf.put(cy * uRow + cx * uPix, uv.toInt().coerceIn(16, 240).toByte())
+                        vBuf.put(cy * vRow + cx * vPix, vv.toInt().coerceIn(16, 240).toByte())
+                    }
+                }
+            }
+        }
+        chromaWorkers.forEach { it.get() }
     }
 }
