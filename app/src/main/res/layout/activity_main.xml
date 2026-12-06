@@ -1,1 +1,171 @@
-1
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:padding="16dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_horizontal"
+        android:orientation="vertical">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="16dp"
+            android:text="本地离线换脸（照片 + 视频）"
+            android:textSize="20sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="换脸模型（可切换对比效果；没下载的先点下面“下载 / 补全模型”）" />
+
+        <Spinner
+            android:id="@+id/spSwapModel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp" />
+
+        <Button
+            android:id="@+id/btnDownloadModels"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="下载 / 补全模型（自动走镜像，可断点续传）" />
+
+        <Button
+            android:id="@+id/btnBench"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="测速：CPU 与 NPU 哪个更快（只测所选换脸模型）" />
+
+        <Button
+            android:id="@+id/btnImportModels"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="导入模型文件（选手机里已下好的 .onnx）" />
+
+        <Button
+            android:id="@+id/btnSelectSource"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="1. 选人脸照片（可多选，越多越像）" />
+
+        <ImageView
+            android:id="@+id/ivSourcePreview"
+            android:layout_width="120dp"
+            android:layout_height="120dp"
+            android:layout_marginVertical="8dp"
+            android:background="#EEEEEE"
+            android:scaleType="centerCrop" />
+
+        <Button
+            android:id="@+id/btnSelectTarget"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="2A. 选目标照片" />
+
+        <Button
+            android:id="@+id/btnSelectVideo"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="2B. 选目标视频" />
+
+        <CheckBox
+            android:id="@+id/cbAllFaces"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="替换画面里所有人脸（默认只换最大的一张）" />
+
+        <CheckBox
+            android:id="@+id/cbOcclusion"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:checked="true"
+            android:text="处理遮挡（手、眼镜、话筒等挡住脸的地方保留原图）" />
+
+        <CheckBox
+            android:id="@+id/cbStrict"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="严格模式（侧脸/低头角度稍大就保留原脸；默认关闭，只在接近纯侧脸、大幅低头时才保留原脸）" />
+
+        <CheckBox
+            android:id="@+id/cbPrecise"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:checked="true"
+            android:text="高精度关键点（侧脸、歪头更准，稍慢）" />
+
+        <CheckBox
+            android:id="@+id/cbReduceFps"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:checked="true"
+            android:text="视频降到 15 帧/秒（快一倍以上；取消勾选保持原帧率）" />
+
+        <CheckBox
+            android:id="@+id/cbFast"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="速度优先（关键点每 3 帧精修一次，帧率降到 10；会略降稳定性）" />
+
+        <CheckBox
+            android:id="@+id/cbSkip"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="极速：隔帧换脸（中间帧复用上一帧换好的脸，约快 30%；嘴型会慢半拍，仅视频有效）" />
+
+        <CheckBox
+            android:id="@+id/cbNnapi"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="实验：用手机 NPU/GPU 加速（FP16，可能更快，也可能出错；切换会重新加载模型）" />
+
+        <TextView
+            android:id="@+id/tvStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginVertical="12dp"
+            android:background="#F5F5F5"
+            android:padding="12dp"
+            android:text="状态：等待…"
+            android:textColor="#333333" />
+
+        <Button
+            android:id="@+id/btnStartSwap"
+            android:layout_width="match_parent"
+            android:layout_height="56dp"
+            android:backgroundTint="#2196F3"
+            android:text="3. 开始换脸并保存到相册"
+            android:textColor="#FFFFFF" />
+
+        <Button
+            android:id="@+id/btnStop"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:backgroundTint="#E53935"
+            android:text="停止处理"
+            android:textColor="#FFFFFF"
+            android:visibility="gone" />
+
+        <Button
+            android:id="@+id/btnPlay"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="播放换脸后的视频"
+            android:visibility="gone" />
+
+        <ImageView
+            android:id="@+id/ivResultPreview"
+            android:layout_width="match_parent"
+            android:layout_height="400dp"
+            android:layout_marginTop="16dp"
+            android:scaleType="fitCenter" />
+    </LinearLayout>
+</ScrollView>
