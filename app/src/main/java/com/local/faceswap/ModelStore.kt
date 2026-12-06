@@ -5,13 +5,6 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import java.io.File
 
-/**
- * 模型不打包进 APK（安装包只有几十 MB，覆盖安装不用重新下几百 MB）。
- * 模型放在应用私有目录 filesDir/models：
- *  - 覆盖安装（签名相同）时这个目录会保留，不用重新下载；
- *  - 缺的模型可以在应用里下载（走镜像、断点续传），或从手机里已有的 .onnx 文件导入；
- *  - 换脸模型可以在界面里切换，各个模型的文件互不影响。
- */
 object ModelStore {
     class Spec(
         val name: String,
