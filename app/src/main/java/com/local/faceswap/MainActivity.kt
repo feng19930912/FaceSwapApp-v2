@@ -46,6 +46,7 @@ class MainActivity : AppCompatActivity() {
 
     private val forceAllFaces = false
     private val forceFpsCap = 10
+    private val forceFpsCap = 15
 
     private val pickSources = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         if (uris.isEmpty()) return@registerForActivityResult
@@ -86,9 +87,7 @@ class MainActivity : AppCompatActivity() {
         if (uri == null) return@registerForActivityResult
         lifecycleScope.launch {
             try {
-                val bmp = withContext(Dispatchers.IO) {
-                    ImageIO.load(this@MainActivity, uri, maxSide = 1024)
-                }
+                val bmp = withContext(Dispatchers.IO) { ImageIO.load(this@MainActivity, uri, maxSide = 1024) }
                 targetImage = bmp
                 targetVideo = null
                 btnPlay.visibility = View.GONE
@@ -155,15 +154,13 @@ class MainActivity : AppCompatActivity() {
     private fun hideIfExists(id: Int) {
         try {
             findViewById<View>(id)?.visibility = View.GONE
-        } catch (_: Throwable) {
-        }
+        } catch (_: Throwable) {}
     }
 
     private fun loadEngine(keepMessage: Boolean = false) {
         btnStart.isEnabled = false
-        val previousMessage = tvStatus.text.toString()
-        tvStatus.text = (if (keepMessage) "$previousMessage\n\n" else "") + "正在加载模型…"
-
+        val prevMsg = tvStatus.text.toString()
+        tvStatus.text = (if (keepMessage) prevMsg + "\n\n" else "") + "正在加载模型…"
         lifecycleScope.launch {
             try {
                 val old = engine
@@ -204,9 +201,9 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val sourcePhotos = sources
-        val image = targetImage
-        val video = targetVideo
+        val srcPhotos = sources
+        val img = targetImage
+        val vid = targetVideo
         val token = CancelToken()
         cancelToken = token
 
@@ -218,7 +215,7 @@ class MainActivity : AppCompatActivity() {
         eng.refineEvery = 3
         eng.adaptiveRefine = true
         eng.fullDetectEvery = 15
-        eng.swapEvery = 2
+        eng.swapEvery = 1
 
         btnStart.isEnabled = false
         btnStop.visibility = if (video != null) View.VISIBLE else View.GONE
@@ -234,17 +231,12 @@ class MainActivity : AppCompatActivity() {
                 }
                 sourceIdentity = identity
 
-                if (video != null) {
-                    val outputFile = withContext(Dispatchers.Default) {
-                        VideoSwapProcessor.process(
-                            applicationContext, video, eng, identity,
-                            forceAllFaces, forceFpsCap, token
-                        ) { progress ->
+                if (vid != null) {
+                    val file = withContext(Dispatchers.Default) {
+                        VideoSwapProcessor.process(applicationContext, vid, eng, identity, forceAllFaces, forceFpsCap, token) { p ->
                             runOnUiThread {
-                                val eta = if (progress.etaSeconds < 0) "计算中" else
-                                    "${progress.etaSeconds / 60}分${progress.etaSeconds % 60}秒"
-                                tvStatus.text = "视频换脸中 ${progress.percent}%（已处理 ${progress.frames} 帧，预计还需 $eta）\n" +
-                                    "${thermalText()}\n请保持前台。"
+                                val eta = if (p.etaSeconds < 0) "计算中" else "${p.etaSeconds / 60}分${p.etaSeconds % 60}秒"
+                                tvStatus.text = "视频换脸中 ${p.percent}%（已处理 ${p.frames} 帧，预计还需 $eta）\n${thermalText()}\n请保持前台。"
                             }
                         }
                     }
@@ -254,14 +246,14 @@ class MainActivity : AppCompatActivity() {
                     }
                     lastVideoUri = saved
                     btnPlay.visibility = View.VISIBLE
-                    val seconds = (SystemClock.elapsedRealtime() - startTime) / 1000
-                    tvStatus.text = "视频完成：用时 ${seconds / 60} 分 ${seconds % 60} 秒；模型 $modelName。\n已保存到相册 Movies/FaceSwap。"
-                } else if (image != null) {
+                    val secs = (SystemClock.elapsedRealtime() - t0) / 1000
+                    tvStatus.text = "视频完成：用时 ${secs / 60} 分 ${secs % 60} 秒；模型 $modelName。\n已保存到相册 Movies/FaceSwap。"
+                } else if (img != null) {
                     val result = withContext(Dispatchers.Default) {
                         withContext(Dispatchers.Main) { tvStatus.text = "正在换脸…" }
-                        val swapResult = eng.swap(image, identity, forceAllFaces)
-                        ImageIO.saveToGallery(applicationContext, swapResult.bitmap)
-                        swapResult
+                        val r = eng.swap(img, identity, forceAllFaces)
+                        ImageIO.saveToGallery(applicationContext, r.bitmap)
+                        r
                     }
                     val seconds = (SystemClock.elapsedRealtime() - startTime) / 1000.0
                     ivResult.setImageBitmap(result.bitmap)
