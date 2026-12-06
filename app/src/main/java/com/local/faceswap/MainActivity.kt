@@ -45,8 +45,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnImport: Button
 
     private val forceAllFaces = false
-    private val forceFpsCap = 10
-    private val forceFpsCap = 15
+    private val forceFpsCap = 0
 
     private val pickSources = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         if (uris.isEmpty()) return@registerForActivityResult
@@ -71,9 +70,7 @@ class MainActivity : AppCompatActivity() {
             btnImport.isEnabled = false
             tvStatus.text = "正在导入模型文件…"
             try {
-                val report = withContext(Dispatchers.IO) {
-                    ModelStore.importFiles(applicationContext, uris)
-                }
+                val report = withContext(Dispatchers.IO) { ModelStore.importFiles(applicationContext, uris) }
                 tvStatus.text = report.joinToString("\n")
             } catch (e: Throwable) {
                 tvStatus.text = "导入失败：${e.message}"
@@ -105,9 +102,7 @@ class MainActivity : AppCompatActivity() {
             targetVideo = uri
             targetImage = null
             btnPlay.visibility = View.GONE
-            val frame = withContext(Dispatchers.IO) {
-                ImageIO.videoFirstFrame(this@MainActivity, uri)
-            }
+            val frame = withContext(Dispatchers.IO) { ImageIO.videoFirstFrame(this@MainActivity, uri) }
             if (frame != null) ivResult.setImageBitmap(frame) else ivResult.setImageDrawable(null)
             tvStatus.text = "目标视频已选择。点“开始换脸”。"
         }
@@ -147,41 +142,37 @@ class MainActivity : AppCompatActivity() {
         hideIfExists(R.id.btnDownloadModels)
         hideIfExists(R.id.btnBench)
         hideIfExists(R.id.spSwapModel)
-
         loadEngine()
     }
 
     private fun hideIfExists(id: Int) {
         try {
             findViewById<View>(id)?.visibility = View.GONE
-        } catch (_: Throwable) {}
+        } catch (_: Throwable) {
+        }
     }
 
     private fun loadEngine(keepMessage: Boolean = false) {
         btnStart.isEnabled = false
-        val prevMsg = tvStatus.text.toString()
-        tvStatus.text = (if (keepMessage) prevMsg + "\n\n" else "") + "正在加载模型…"
+        val previousMessage = tvStatus.text.toString()
+        tvStatus.text = (if (keepMessage) "$previousMessage\n\n" else "") + "正在加载模型…"
+
         lifecycleScope.launch {
             try {
                 val old = engine
                 engine = null
                 val eng = withContext(Dispatchers.IO) {
                     old?.close()
-                    val preferredHyperswap = SwapModels.ALL.firstOrNull { model ->
-                        model.id == "hyperswap_1a_256" &&
-                            ModelStore.isInstalled(applicationContext, model)
-                    }
-                    val inswapperFallback = SwapModels.ALL.first { model ->
-                        model.id == "inswapper_128_fp16"
-                    }
-                    val selectedModel = preferredHyperswap ?: inswapperFallback
-                    val models = ModelStore.prepare(applicationContext, selectedModel)
+                    val preferred = SwapModels.ALL.firstOrNull { model ->
+                        model.id == "hyperswap_1a_256" && ModelStore.isInstalled(applicationContext, model)
+                    } ?: SwapModels.DEFAULT
+                    val models = ModelStore.prepare(applicationContext, preferred)
                     modelName = models.swapperName
                     FaceSwapEngine(models, useNnapi = true)
                 }
                 engine = eng
                 btnStart.isEnabled = true
-                tvStatus.text = "就绪（换脸模型：$modelName，NPU/GPU 加速已启用）。先选人脸照片，再选目标照片或视频。"
+                tvStatus.text = "就绪（换脸模型：$modelName，NNAPI 加速已启用）。先选人脸照片，再选目标照片或视频。"
             } catch (e: ModelStore.MissingModelsException) {
                 val missingList = e.missing.joinToString("\n") { spec ->
                     "· ${spec.name}（${spec.label}，约 ${spec.sizeHintMb}MB 以上）"
@@ -201,9 +192,9 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val srcPhotos = sources
-        val img = targetImage
-        val vid = targetVideo
+        val sourcePhotos = sources
+        val image = targetImage
+        val video = targetVideo
         val token = CancelToken()
         cancelToken = token
 
@@ -212,9 +203,11 @@ class MainActivity : AppCompatActivity() {
         eng.setOcclusion(true)
         eng.strictMode = false
         eng.preciseLandmarks = true
-        eng.refineEvery = 3
+        // Run the expensive 2D landmark refiner every fifth frame; detector landmarks are still refreshed each frame.
+        eng.refineEvery = 5
         eng.adaptiveRefine = true
-        eng.fullDetectEvery = 15
+        eng.fullDetectEvery = 6
+        eng.temporalSmooth = false
         eng.swapEvery = 1
 
         btnStart.isEnabled = false
@@ -231,29 +224,30 @@ class MainActivity : AppCompatActivity() {
                 }
                 sourceIdentity = identity
 
-                if (vid != null) {
-                    val file = withContext(Dispatchers.Default) {
-                        VideoSwapProcessor.process(applicationContext, vid, eng, identity, forceAllFaces, forceFpsCap, token) { p ->
+                if (video != null) {
+                    val outputFile = withContext(Dispatchers.Default) {
+                        VideoSwapProcessor.process(applicationContext, video, eng, identity, forceAllFaces, forceFpsCap, token) { progress ->
                             runOnUiThread {
-                                val eta = if (p.etaSeconds < 0) "计算中" else "${p.etaSeconds / 60}分${p.etaSeconds % 60}秒"
-                                tvStatus.text = "视频换脸中 ${p.percent}%（已处理 ${p.frames} 帧，预计还需 $eta）\n${thermalText()}\n请保持前台。"
+                                val eta = if (progress.etaSeconds < 0) "计算中" else {
+                                    "${progress.etaSeconds / 60}分${progress.etaSeconds % 60}秒"
+                                }
+                                tvStatus.text = "视频换脸中 ${progress.percent}%（已处理 ${progress.frames} 帧，预计还需 $eta）\n" +
+                                    "${thermalText()}\n请保持前台。"
                             }
                         }
                     }
                     tvStatus.text = "正在保存到相册…"
-                    val saved = withContext(Dispatchers.IO) {
-                        ImageIO.saveVideoToGallery(applicationContext, outputFile)
-                    }
+                    val saved = withContext(Dispatchers.IO) { ImageIO.saveVideoToGallery(applicationContext, outputFile) }
                     lastVideoUri = saved
                     btnPlay.visibility = View.VISIBLE
-                    val secs = (SystemClock.elapsedRealtime() - t0) / 1000
-                    tvStatus.text = "视频完成：用时 ${secs / 60} 分 ${secs % 60} 秒；模型 $modelName。\n已保存到相册 Movies/FaceSwap。"
-                } else if (img != null) {
+                    val seconds = (SystemClock.elapsedRealtime() - startTime) / 1000
+                    tvStatus.text = "视频完成：用时 ${seconds / 60} 分 ${seconds % 60} 秒；模型 $modelName。\n已保存到相册 Movies/FaceSwap。"
+                } else if (image != null) {
                     val result = withContext(Dispatchers.Default) {
                         withContext(Dispatchers.Main) { tvStatus.text = "正在换脸…" }
-                        val r = eng.swap(img, identity, forceAllFaces)
-                        ImageIO.saveToGallery(applicationContext, r.bitmap)
-                        r
+                        val swapResult = eng.swap(image, identity, forceAllFaces)
+                        ImageIO.saveToGallery(applicationContext, swapResult.bitmap)
+                        swapResult
                     }
                     val seconds = (SystemClock.elapsedRealtime() - startTime) / 1000.0
                     ivResult.setImageBitmap(result.bitmap)
@@ -304,7 +298,7 @@ class MainActivity : AppCompatActivity() {
         }
         try {
             startActivity(intent)
-        } catch (e: ActivityNotFoundException) {
+        } catch (_: ActivityNotFoundException) {
             Toast.makeText(this, "没有找到可以播放视频的应用，请到相册 Movies/FaceSwap 里打开", Toast.LENGTH_LONG).show()
         }
     }
