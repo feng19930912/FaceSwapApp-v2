@@ -38,35 +38,44 @@ object Align {
         0.61507734f, 0.72034453f
     )
 
-    /** 最小二乘相似变换：把检测到的 5 个点（原图坐标）对齐到模板（size×size 的裁剪图坐标）。 */
-    fun estimate(src: FloatArray, template: FloatArray, size: Int): Affine {
+    private val EQUAL_WEIGHTS = floatArrayOf(1f, 1f, 1f, 1f, 1f)
+
+    /**
+     * 加权最小二乘相似变换：把检测到的 5 个点（原图坐标）对齐到模板（size×size 的裁剪图坐标）。
+     * weights 是每个点的权重（默认等权）；权重越大，这个点对对齐的影响越大。
+     */
+    fun estimate(src: FloatArray, template: FloatArray, size: Int, weights: FloatArray = EQUAL_WEIGHTS): Affine {
         val n = 5
+        var wsum = 0f
         var smx = 0f
         var smy = 0f
         var dmx = 0f
         var dmy = 0f
         for (i in 0 until n) {
-            smx += src[2 * i]
-            smy += src[2 * i + 1]
-            dmx += template[2 * i] * size
-            dmy += template[2 * i + 1] * size
+            val w = weights[i]
+            wsum += w
+            smx += w * src[2 * i]
+            smy += w * src[2 * i + 1]
+            dmx += w * template[2 * i] * size
+            dmy += w * template[2 * i + 1] * size
         }
-        smx /= n
-        smy /= n
-        dmx /= n
-        dmy /= n
+        smx /= wsum
+        smy /= wsum
+        dmx /= wsum
+        dmy /= wsum
 
         var a = 0f
         var b = 0f
         var ss = 0f
         for (i in 0 until n) {
+            val w = weights[i]
             val sx = src[2 * i] - smx
             val sy = src[2 * i + 1] - smy
             val dx = template[2 * i] * size - dmx
             val dy = template[2 * i + 1] * size - dmy
-            a += dx * sx + dy * sy
-            b += dy * sx - dx * sy
-            ss += sx * sx + sy * sy
+            a += w * (dx * sx + dy * sy)
+            b += w * (dy * sx - dx * sy)
+            ss += w * (sx * sx + sy * sy)
         }
         val norm = sqrt(a * a + b * b)
         val scale = norm / ss

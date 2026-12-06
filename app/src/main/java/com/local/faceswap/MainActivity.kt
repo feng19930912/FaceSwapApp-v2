@@ -45,7 +45,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnImport: Button
 
     private val forceAllFaces = false
-    private val forceFpsCap = 0
+    private val forceFpsCap = 30
 
     private val pickSources = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         if (uris.isEmpty()) return@registerForActivityResult
@@ -241,7 +241,7 @@ class MainActivity : AppCompatActivity() {
                     lastVideoUri = saved
                     btnPlay.visibility = View.VISIBLE
                     val seconds = (SystemClock.elapsedRealtime() - startTime) / 1000
-                    tvStatus.text = "视频完成：用时 ${seconds / 60} 分 ${seconds % 60} 秒；模型 $modelName。\n已保存到相册 Movies/FaceSwap。"
+                    tvStatus.text = "视频完成：用时 ${seconds / 60} 分 ${seconds % 60} 秒；模型 $modelName。\n已保存到相册 Movies/FaceSwap。\n${eng.timingSummary()}"
                 } else if (image != null) {
                     val result = withContext(Dispatchers.Default) {
                         withContext(Dispatchers.Main) { tvStatus.text = "正在换脸…" }
@@ -252,7 +252,7 @@ class MainActivity : AppCompatActivity() {
                     val seconds = (SystemClock.elapsedRealtime() - startTime) / 1000.0
                     ivResult.setImageBitmap(result.bitmap)
                     tvStatus.text = "完成：换了 ${result.facesSwapped} 张；身份取自 ${identity.photosUsed}/${identity.photosTotal} 张照片；" +
-                        "用时 ${"%.1f".format(seconds)} 秒。\n已保存到相册 Pictures/FaceSwap。"
+                        "用时 ${"%.1f".format(seconds)} 秒。\n已保存到相册 Pictures/FaceSwap。\n${eng.timingSummary()}"
                 }
             } catch (e: Throwable) {
                 tvStatus.text = "处理出错：${e.javaClass.simpleName}: ${e.message}"

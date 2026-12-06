@@ -17,7 +17,6 @@ class VideoTracker {
     var prevScore: Float = 1f
     var miss: Int = 0
     var gate: Float = 1f
-    var lockEmb: FloatArray? = null
     var refOffset: FloatArray? = null
     var sinceRefine: Int = 0
     var prevCrop: FloatArray? = null
@@ -146,7 +145,7 @@ class FaceSwapEngine(models: ModelStore.Models, useNnapi: Boolean = false) {
             return out
         }
 
-        val pick = pickTarget(frame, faces, tracker)
+        val pick = pickTarget(faces, tracker)
         val chosen = pick.first
         val matched = pick.second
         val refined = refineTracked(frame, chosen, tracker, matched)
@@ -161,7 +160,8 @@ class FaceSwapEngine(models: ModelStore.Models, useNnapi: Boolean = false) {
         val continuous = matched && prev != null && tracker.miss == 0
         val usePrevCrop = temporalSmooth && continuous
         val raw = gateOf(tf)
-        val g = if (raw < tracker.gate) raw else 0.5f * raw + 0.5f * tracker.gate
+        // 下降时每帧最多降 0.25（避免嘴角/检测瞬时抖动让脸一下子消失），上升时按一半的比例靠近
+        val g = if (raw < tracker.gate) max(raw, tracker.gate - 0.25f) else tracker.gate + (raw - tracker.gate) * 0.5f
         tracker.gate = g
         tracker.prevKps = kps
         tracker.prevScore = chosen.score
@@ -236,30 +236,13 @@ class FaceSwapEngine(models: ModelStore.Models, useNnapi: Boolean = false) {
         return r
     }
 
-    private fun pickTarget(frame: Frame, faces: List<DetectedFace>, tr: VideoTracker): Pair<DetectedFace, Boolean> {
-        val prev = tr.prevKps
-        if (prev == null) {
-            val first = faces[0]
-            if (tr.lockEmb == null && FacePose.frontal(first.kps)) tr.lockEmb = arcFace.embed(frame, first)
-            return Pair(first, false)
-        }
+    /** 选离上一帧脸中心最近的脸（身份向量以前每帧都算，但从没参与选人，已删除）。 */
+    private fun pickTarget(faces: List<DetectedFace>, tr: VideoTracker): Pair<DetectedFace, Boolean> {
+        val prev = tr.prevKps ?: return Pair(faces[0], false)
         val pc = FacePose.center(prev)
         val pr = max(FacePose.radius(prev), 1f)
         val chosen = faces.minByOrNull { face -> dist(FacePose.center(face.kps), pc) } ?: faces[0]
         val position = dist(FacePose.center(chosen.kps), pc) / pr
-
-        val lock = tr.lockEmb
-        if (lock != null && FacePose.frontal(chosen.kps)) {
-            val embedding = arcFace.embed(frame, chosen)
-            val similarity = dot(lock, embedding)
-            if (similarity > 0.5f) {
-                val mixed = FloatArray(512) { i -> 0.92f * lock[i] + 0.08f * embedding[i] }
-                normalize(mixed)
-                tr.lockEmb = mixed
-            }
-        } else if (lock == null && FacePose.frontal(chosen.kps)) {
-            tr.lockEmb = arcFace.embed(frame, chosen)
-        }
         return Pair(chosen, position < 2.5f)
     }
 
@@ -267,12 +250,6 @@ class FaceSwapEngine(models: ModelStore.Models, useNnapi: Boolean = false) {
         val dx = a[0] - b[0]
         val dy = a[1] - b[1]
         return sqrt(dx * dx + dy * dy)
-    }
-
-    private fun dot(a: FloatArray, b: FloatArray): Float {
-        var s = 0f
-        for (i in a.indices) s += a[i] * b[i]
-        return s
     }
 
     private fun normalize(v: FloatArray) {

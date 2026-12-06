@@ -17,6 +17,10 @@ class FaceSwapper(
 ) {
     private val session = env.createSession(modelPath, Ort.options(useNnapi))
 
+    // 对齐时各关键点的权重：左眼、右眼、鼻尖、左嘴角、右嘴角。
+    // 嘴角会随表情、说话、嘴里有东西而移动，权重调低，裁剪就不会跟着嘴角晃。
+    private val ALIGN_WEIGHTS = floatArrayOf(1f, 1f, 1f, 0.4f, 0.4f)
+
     var warpNs = 0L
     var inferNs = 0L
     var pasteNs = 0L
@@ -76,13 +80,13 @@ class FaceSwapper(
         reuse: FloatArray? = null
     ): FloatArray {
         val t0 = System.nanoTime()
-        val aff = Align.estimate(face.kps, Align.ARCFACE_128, size)
+        val aff = Align.estimate(face.kps, Align.ARCFACE_128, size, ALIGN_WEIGHTS)
         val inv = aff.inverse()
         val crop = Align.warp(frame, inv, size)
         val chw = if (spec.kind == SwapKind.INSWAPPER) Align.toCHW01(crop, size) else Align.toCHW(crop, size)
         val oc = occluder
         val occCrop: FloatArray = if (occlusionEnabled && oc != null && size != 256) {
-            Align.warp(frame, Align.estimate(face.kps, Align.ARCFACE_128, 256).inverse(), 256)
+            Align.warp(frame, Align.estimate(face.kps, Align.ARCFACE_128, 256, ALIGN_WEIGHTS).inverse(), 256)
         } else crop
         val occTask = java.util.concurrent.Callable<Pair<FloatArray, Long>> {
             val start = System.nanoTime()
@@ -224,11 +228,8 @@ class FaceSwapper(
                     val top = o00 + (o10 - o00) * ofx
                     val bottom = o01 + (o11 - o01) * ofx
                     val maskWeight = (top + (bottom - top) * ofy).coerceIn(0f, 1f)
-                    val maskedWeight = min(weight, maskWeight)
-                    val occlusionBlend = 0.85f
-                    weight = if (maskWeight <= 0.02f) 0f else {
-                        weight * (1f - occlusionBlend) + maskedWeight * occlusionBlend
-                    }
+                    // 被判为遮挡的地方完全保留原图，不再留 15% 的换脸透出（那就是半透明穿模）
+                    weight = if (maskWeight <= 0.02f) 0f else min(weight, maskWeight)
                 }
                 if (weight > 0f && n > 0) {
                     val tdx = x - tc[0]
