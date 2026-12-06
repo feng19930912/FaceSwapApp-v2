@@ -228,11 +228,12 @@ class MainActivity : AppCompatActivity() {
                     val outputFile = withContext(Dispatchers.Default) {
                         VideoSwapProcessor.process(applicationContext, video, eng, identity, forceAllFaces, forceFpsCap, token) { progress ->
                             runOnUiThread {
+                                val timing = eng.timingSummary()
                                 val eta = if (progress.etaSeconds < 0) "计算中" else {
                                     "${progress.etaSeconds / 60}分${progress.etaSeconds % 60}秒"
                                 }
                                 tvStatus.text = "视频换脸中 ${progress.percent}%（已处理 ${progress.frames} 帧，预计还需 $eta）\n" +
-                                    "${thermalText()}\n请保持前台。"
+                                    "${thermalText()}\n$timing\n请保持前台。"
                             }
                         }
                     }
