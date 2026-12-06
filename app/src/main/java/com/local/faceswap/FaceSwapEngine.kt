@@ -67,7 +67,7 @@ class FaceSwapEngine(models: ModelStore.Models, useNnapi: Boolean = false) {
      */
     var swapEvery: Int = 1
 
-    /** 是否处理遮挡（手、眼镜等挡住脸的东西不被换掉）。 */
+    /** 是否处理遮挡（手、眼镜等挡住脸的东西）。 */
     fun setOcclusion(enabled: Boolean) {
         swapper.occlusionEnabled = enabled
     }
@@ -266,58 +266,32 @@ class FaceSwapEngine(models: ModelStore.Models, useNnapi: Boolean = false) {
         return r
     }
 
-    /** 在多张脸里挑出“那个人”。返回 (脸, 是否和上一帧连续)。 */
+    /** 在多张脸里只选择离上一帧中心最近的一张，并且最多对该脸运行一次身份特征比对。 */
     private fun pickTarget(frame: Frame, faces: List<DetectedFace>, tr: VideoTracker): Pair<DetectedFace, Boolean> {
         val prev = tr.prevKps
         if (prev == null) {
-            val f = faces[0]
-            if (tr.lockEmb == null && FacePose.frontal(f.kps)) tr.lockEmb = arcFace.embed(frame, f)
-            return Pair(f, false)
+            val first = faces[0]
+            if (tr.lockEmb == null && FacePose.frontal(first.kps)) tr.lockEmb = arcFace.embed(frame, first)
+            return Pair(first, false)
         }
         val pc = FacePose.center(prev)
         val pr = max(FacePose.radius(prev), 1f)
-
-        if (faces.size == 1) {
-            val f = faces[0]
-            return Pair(f, dist(FacePose.center(f.kps), pc) / pr < 4f)
-        }
+        val chosen = faces.minByOrNull { face -> dist(FacePose.center(face.kps), pc) } ?: faces[0]
+        val position = dist(FacePose.center(chosen.kps), pc) / pr
 
         val lock = tr.lockEmb
-        var best: DetectedFace? = null
-        var bestCost = Float.MAX_VALUE
-        var bestPos = 0f
-        var bestEmb: FloatArray? = null
-        var bestSim = -1f
-        for (f in faces) {
-            val pos = dist(FacePose.center(f.kps), pc) / pr
-            var sim = Float.NaN
-            var emb: FloatArray? = null
-            // 侧脸的身份特征不可靠，只有够“正”的脸才拿来比对
-            if (lock != null && FacePose.frontal(f.kps)) {
-                emb = arcFace.embed(frame, f)
-                sim = dot(lock, emb)
+        if (lock != null && FacePose.frontal(chosen.kps)) {
+            val embedding = arcFace.embed(frame, chosen)
+            val similarity = dot(lock, embedding)
+            if (similarity > 0.5f) {
+                val mixed = FloatArray(512) { i -> 0.92f * lock[i] + 0.08f * embedding[i] }
+                normalize(mixed)
+                tr.lockEmb = mixed
             }
-            val cost = 0.5f * min(pos, 8f) + (if (sim.isNaN()) 0.6f else 1f - sim)
-            if (cost < bestCost) {
-                best = f
-                bestCost = cost
-                bestPos = pos
-                bestEmb = emb
-                bestSim = sim
-            }
-        }
-        val chosen = best ?: faces[0]
-
-        val e = bestEmb
-        if (lock != null && e != null && bestSim > 0.5f) {
-            // 慢慢更新身份特征，适应光线和表情变化
-            val mixed = FloatArray(512) { i -> 0.92f * lock[i] + 0.08f * e[i] }
-            normalize(mixed)
-            tr.lockEmb = mixed
         } else if (lock == null && FacePose.frontal(chosen.kps)) {
             tr.lockEmb = arcFace.embed(frame, chosen)
         }
-        return Pair(chosen, bestPos < 2.5f)
+        return Pair(chosen, position < 2.5f)
     }
 
     private fun dist(a: FloatArray, b: FloatArray): Float {

@@ -64,7 +64,9 @@ class MainActivity : AppCompatActivity() {
         if (uris.isEmpty()) return@registerForActivityResult
         lifecycleScope.launch {
             try {
-                val loaded = withContext(Dispatchers.IO) { uris.map { ImageIO.load(this@MainActivity, it) } }
+                val loaded = withContext(Dispatchers.IO) {
+                    uris.map { ImageIO.load(this@MainActivity, it, maxSide = 1024) }
+                }
                 sources = loaded
                 sourceIdentity = null
                 ivSource.setImageBitmap(loaded[0])
@@ -95,7 +97,9 @@ class MainActivity : AppCompatActivity() {
         if (uri == null) return@registerForActivityResult
         lifecycleScope.launch {
             try {
-                val bmp = withContext(Dispatchers.IO) { ImageIO.load(this@MainActivity, uri) }
+                val bmp = withContext(Dispatchers.IO) {
+                    ImageIO.load(this@MainActivity, uri, maxSide = 1024)
+                }
                 targetImage = bmp
                 targetVideo = null
                 btnPlay.visibility = View.GONE
@@ -155,6 +159,11 @@ class MainActivity : AppCompatActivity() {
         btnBench.setOnClickListener { runBenchmark() }
         cbNnapi = findViewById(R.id.cbNnapi)
         spSwap = findViewById(R.id.spSwapModel)
+
+        // Keep advanced controls out of the default UI; runtime defaults are fixed in startSwap().
+        listOf(cbAll, cbReduceFps, cbOcclusion, cbStrict, cbPrecise, cbFast, cbSkip, cbNnapi, spSwap)
+            .forEach { it.visibility = View.GONE }
+
         swapModel = SwapModels.byId(getSharedPreferences("faceswap", Context.MODE_PRIVATE).getString("swap_model", null))
         refreshSpinner()
         spSwap.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
@@ -314,9 +323,9 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "请先选择人脸照片，以及目标照片或视频", Toast.LENGTH_SHORT).show()
             return
         }
-        val allFaces = cbAll.isChecked
-        val fast = cbFast.isChecked
-        val fpsCap = if (fast) 10 else if (cbReduceFps.isChecked) 15 else 0
+        val allFaces = false
+        val fast = false
+        val fpsCap = 15
         val srcPhotos = sources
         val img = targetImage
         val vid = targetVideo

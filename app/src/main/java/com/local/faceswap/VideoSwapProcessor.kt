@@ -27,7 +27,7 @@ class VideoProgress(val percent: Int, val frames: Int, val etaSeconds: Long)
  */
 object VideoSwapProcessor {
     private const val TIMEOUT_US = 10_000L
-    private const val MAX_LONG_SIDE = 1920
+    private const val MAX_LONG_SIDE = 720
 
     private class YuvParams(val full: Boolean, val bt709: Boolean)
 
@@ -72,7 +72,7 @@ object VideoSwapProcessor {
             val outFps = if (fpsCap > 0) min(fpsCap, srcFps) else srcFps
             val stepUs = 1_000_000L / max(1, outFps)
 
-            // 转正后的尺寸；太大的视频缩到长边 1920 以内（换脸模型本身只有 256，大了纯粹浪费时间）
+            // 转正后的尺寸；太大的视频缩到长边 720 以内，限制逐帧像素缓冲的内存占用。
             val upW = if (rotation == 90 || rotation == 270) srcH else srcW
             val upH = if (rotation == 90 || rotation == 270) srcW else srcH
             val scale = min(1f, MAX_LONG_SIDE.toFloat() / max(upW, upH))
