@@ -17,13 +17,13 @@ class VideoTracker {
     var prevScore: Float = 1f
     var miss: Int = 0
     var gate: Float = 1f
-    var lockEmb: FloatArray? = null // 被跟踪那个人的身份特征，用来在两人交叉、贴脸时认人
-    var refOffset: FloatArray? = null // 上次“精修关键点 − 检测器关键点”的偏移，隔帧精修时复用
+    var lockEmb: FloatArray? = null
+    var refOffset: FloatArray? = null
     var sinceRefine: Int = 0
-    var prevCrop: FloatArray? = null // 上一帧换好的脸（标准脸空间），用于时间平滑
-    var sinceFull: Int = 0 // 距离上次整帧检测过了几帧
-    var sinceSwap: Int = 0 // 距离上次真正跑换脸推理过了几帧（隔帧换脸用）
-    var cropYaw: Float = 0f // 上次换脸推理时脸的偏转/俯仰，角度变化大就不复用
+    var prevCrop: FloatArray? = null
+    var sinceFull: Int = 0
+    var sinceSwap: Int = 0
+    var cropYaw: Float = 0f
     var cropPitch: Float = 0f
 }
 
@@ -42,32 +42,14 @@ class FaceSwapEngine(models: ModelStore.Models, useNnapi: Boolean = false) {
 
     val hasOccluder: Boolean get() = occluder != null
     val hasLandmarker: Boolean get() = landmarker != null
-
-    /** 严格模式：角度稍大就渐隐回原脸，宁可保留原脸也不出崩脸。关闭（默认）= 宽松，只有接近纯侧脸、大幅低头才渐隐。 */
     var strictMode: Boolean = false
-
-    /** 高精度关键点（需要 2dfan4 模型）：侧脸、歪头时对齐更准，稍慢。 */
     var preciseLandmarks: Boolean = true
-
-    /** 视频里高精度关键点每 N 帧精修一次（1 = 每帧）；中间帧沿用上次的修正偏移。 */
     var refineEvery: Int = 1
-
-    /** 脸基本正对镜头时，检测器的 5 点已经够准，直接跳过最慢的 2dfan4 精修；角度变大才精修。速度优先模式开启。 */
     var adaptiveRefine: Boolean = false
-
-    /** 视频里每隔几帧做一次整帧检测；其余帧只在上一帧人脸附近的小区域里检测（更快）。 */
     var fullDetectEvery: Int = 6
-
-    /** 在“标准脸”空间里混合上一帧的换脸结果，减少闪烁（0.7 = 本帧占 70%）。 */
     var temporalSmooth: Boolean = true
-
-    /**
-     * 隔帧换脸：每 N 帧才真正跑一次换脸推理（最慢的一步），中间帧把上一次换好的脸按当前位置贴上去。
-     * 1 = 每帧都换。脸转得比较多时会自动改成重新推理。
-     */
     var swapEvery: Int = 1
 
-    /** 是否处理遮挡（手、眼镜等挡住脸的东西）。 */
     fun setOcclusion(enabled: Boolean) {
         swapper.occlusionEnabled = enabled
     }
@@ -84,7 +66,6 @@ class FaceSwapEngine(models: ModelStore.Models, useNnapi: Boolean = false) {
         landmarker?.calls = 0
     }
 
-    /** 平均每次耗时（毫秒）。 */
     fun timingSummary(): String {
         val d = if (detector.detectCalls > 0) detector.detectNs / 1e6 / detector.detectCalls else 0.0
         val n = max(1, swapper.calls)
@@ -98,7 +79,6 @@ class FaceSwapEngine(models: ModelStore.Models, useNnapi: Boolean = false) {
             "换脸推理 ${i.toInt()}ms，贴回 ${p.toInt()}ms"
     }
 
-    /** 从一张或多张照片提取“要换成的人”：每张取最大的脸，多张取平均，身份更稳。 */
     fun buildSource(photos: List<Bitmap>): SourceIdentity {
         val sum = FloatArray(512)
         var used = 0
@@ -117,7 +97,6 @@ class FaceSwapEngine(models: ModelStore.Models, useNnapi: Boolean = false) {
     fun swap(target: Bitmap, source: SourceIdentity, allFaces: Boolean): SwapResult {
         val faces = detector.detect(target).sortedByDescending { it.area }
         if (faces.isEmpty()) throw IllegalStateException("目标图片里没有检测到人脸")
-
         val frame = Frame.from(target)
         val out = frame.px.copyOf()
         val chosen = if (allFaces) faces else listOf(faces[0])
@@ -137,14 +116,6 @@ class FaceSwapEngine(models: ModelStore.Models, useNnapi: Boolean = false) {
         return SwapResult(bmp, faces.size, swapped, skipped)
     }
 
-    /**
-     * 视频的一帧：
-     *  - 按身份特征 + 位置连续性跟踪同一个人，两人交叉、贴脸时不会换错人；
-     *  - 关键点时间平滑，短暂丢脸时沿用上一帧位置并渐隐；
-     *  - 脸角度过大/检测不可信时快速渐隐（上升慢、下降快，避免把崩脸露出来）；
-     *  - 旁边的脸（接吻、贴脸）划出各自的地盘，换脸不盖到别人脸上。
-     * 返回换好脸的像素（原帧不被修改）。没检测到脸就原样返回。
-     */
     fun swapVideoFrame(frame: Frame, source: SourceIdentity, allFaces: Boolean, tracker: VideoTracker): IntArray {
         val faces = detectForVideo(frame, tracker, allFaces)
         val out = frame.px.copyOf()
@@ -180,7 +151,13 @@ class FaceSwapEngine(models: ModelStore.Models, useNnapi: Boolean = false) {
         val matched = pick.second
         val refined = refineTracked(frame, chosen, tracker, matched)
         val kps = if (matched && prev != null) {
-            FloatArray(10) { i -> refined.kps[i] * 0.7f + prev[i] * 0.3f }
+            val currentCenter = FacePose.center(refined.kps)
+            val previousCenter = FacePose.center(prev)
+            if (dist(currentCenter, previousCenter) < 2f) {
+                prev.copyOf()
+            } else {
+                FloatArray(10) { i -> refined.kps[i] * 0.4f + prev[i] * 0.6f }
+            }
         } else {
             refined.kps
         }
@@ -221,7 +198,6 @@ class FaceSwapEngine(models: ModelStore.Models, useNnapi: Boolean = false) {
         return out
     }
 
-    /** 视频检测：已在跟踪时先在小区域里检测，找不到或到了间隔再整帧检测。 */
     private fun detectForVideo(frame: Frame, tr: VideoTracker, allFaces: Boolean): List<DetectedFace> {
         val pk = tr.prevKps
         if (!allFaces && pk != null && tr.miss == 0 && detector.roiOk && tr.sinceFull < fullDetectEvery - 1) {
@@ -246,7 +222,6 @@ class FaceSwapEngine(models: ModelStore.Models, useNnapi: Boolean = false) {
         return DetectedFace(f.x1, f.y1, f.x2, f.y2, f.score, k)
     }
 
-    /** 视频单人路径：每 refineEvery 帧跑一次 2dfan4，其余帧把上次的修正偏移加到检测器关键点上。 */
     private fun refineTracked(frame: Frame, f: DetectedFace, tr: VideoTracker, matched: Boolean): DetectedFace {
         if (!preciseLandmarks || landmarker == null) return f
         if (adaptiveRefine && matched && f.score > 0.75f &&
@@ -266,7 +241,6 @@ class FaceSwapEngine(models: ModelStore.Models, useNnapi: Boolean = false) {
         return r
     }
 
-    /** 在多张脸里只选择离上一帧中心最近的一张，并且最多对该脸运行一次身份特征比对。 */
     private fun pickTarget(frame: Frame, faces: List<DetectedFace>, tr: VideoTracker): Pair<DetectedFace, Boolean> {
         val prev = tr.prevKps
         if (prev == null) {
