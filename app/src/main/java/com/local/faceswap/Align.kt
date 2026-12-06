@@ -22,7 +22,6 @@ class Affine(val a: Float, val b: Float, val tx: Float, val ty: Float) {
 }
 
 object Align {
-    // FaceFusion 使用的标准人脸模板（归一化坐标，5 点：左眼、右眼、鼻尖、左嘴角、右嘴角）
     val ARCFACE_112_V2 = floatArrayOf(
         0.34191607f, 0.46157411f,
         0.65653393f, 0.45983393f,
@@ -38,35 +37,39 @@ object Align {
         0.61507734f, 0.72034453f
     )
 
-    /** 最小二乘相似变换：把检测到的 5 个点（原图坐标）对齐到模板（size×size 的裁剪图坐标）。 */
-    fun estimate(src: FloatArray, template: FloatArray, size: Int): Affine {
+    /** 加权最小二乘相似变换：把检测到的 5 个点对齐到模板。 */
+    fun estimate(src: FloatArray, template: FloatArray, size: Int, weights: FloatArray = FloatArray(5) { 1f }): Affine {
         val n = 5
         var smx = 0f
         var smy = 0f
         var dmx = 0f
         var dmy = 0f
+        var sw = 0f
         for (i in 0 until n) {
-            smx += src[2 * i]
-            smy += src[2 * i + 1]
-            dmx += template[2 * i] * size
-            dmy += template[2 * i + 1] * size
+            val w = weights[i]
+            sw += w
+            smx += w * src[2 * i]
+            smy += w * src[2 * i + 1]
+            dmx += w * template[2 * i] * size
+            dmy += w * template[2 * i + 1] * size
         }
-        smx /= n
-        smy /= n
-        dmx /= n
-        dmy /= n
+        smx /= sw
+        smy /= sw
+        dmx /= sw
+        dmy /= sw
 
         var a = 0f
         var b = 0f
         var ss = 0f
         for (i in 0 until n) {
+            val w = weights[i]
             val sx = src[2 * i] - smx
             val sy = src[2 * i + 1] - smy
             val dx = template[2 * i] * size - dmx
             val dy = template[2 * i + 1] * size - dmy
-            a += dx * sx + dy * sy
-            b += dy * sx - dx * sy
-            ss += sx * sx + sy * sy
+            a += w * (dx * sx + dy * sy)
+            b += w * (dy * sx - dx * sy)
+            ss += w * (sx * sx + sy * sy)
         }
         val norm = sqrt(a * a + b * b)
         val scale = norm / ss
@@ -77,18 +80,12 @@ object Align {
         return Affine(ra, rb, tx, ty)
     }
 
-    /**
-     * 把原图中的人脸扭正裁成 size×size。
-     * inv：裁剪图坐标 -> 原图坐标（即 estimate() 结果的 inverse()）。
-     * 返回 HWC 排列的 RGB 浮点数（0..255），越界处取边缘像素。
-     * 缩小倍数大（特写、高清大脸）时，每个裁剪像素取 n×n 个子采样求平均，避免锯齿和噪点。
-     */
     fun warp(frame: Frame, inv: Affine, size: Int): FloatArray {
         val out = FloatArray(size * size * 3)
         val w = frame.width
         val h = frame.height
         val px = frame.px
-        val frameStep = sqrt(inv.a * inv.a + inv.b * inv.b) // 裁剪图 1 像素 = 原图多少像素
+        val frameStep = sqrt(inv.a * inv.a + inv.b * inv.b)
         val n = ceil(frameStep).toInt().coerceIn(1, 4)
         val inv2 = 1f / (n * n)
         val acc = FloatArray(3)
@@ -140,26 +137,20 @@ object Align {
         }
     }
 
-    /** HWC(0..255) -> CHW，归一化到 [0,1]（InSwapper 用这一种）。 */
     fun toCHW01(hwc: FloatArray, size: Int): FloatArray {
         val plane = size * size
         val out = FloatArray(3 * plane)
         for (i in 0 until plane) {
-            for (c in 0..2) {
-                out[c * plane + i] = hwc[i * 3 + c] / 255f
-            }
+            for (c in 0..2) out[c * plane + i] = hwc[i * 3 + c] / 255f
         }
         return out
     }
 
-    /** HWC(0..255) -> CHW，归一化到 [-1,1]（ArcFace 与 HyperSwap 都用这一种）。 */
     fun toCHW(hwc: FloatArray, size: Int): FloatArray {
         val plane = size * size
         val out = FloatArray(3 * plane)
         for (i in 0 until plane) {
-            for (c in 0..2) {
-                out[c * plane + i] = (hwc[i * 3 + c] - 127.5f) / 127.5f
-            }
+            for (c in 0..2) out[c * plane + i] = (hwc[i * 3 + c] - 127.5f) / 127.5f
         }
         return out
     }
