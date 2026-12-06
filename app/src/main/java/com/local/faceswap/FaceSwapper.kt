@@ -17,8 +17,7 @@ class FaceSwapper(
 ) {
     private val session = env.createSession(modelPath, Ort.options(useNnapi))
 
-    // 对齐时各关键点的权重：左眼、右眼、鼻尖、左嘴角、右嘴角。
-    // 嘴角权重调低，防止吃东西或说话时画面跟着嘴角晃动。
+    // 对齐时各关键点的权重：嘴角权重调低，防止吃东西或说话时画面跟着嘴角晃动
     private val ALIGN_WEIGHTS = floatArrayOf(1f, 1f, 1f, 0.35f, 0.35f)
 
     var warpNs = 0L
@@ -40,6 +39,7 @@ class FaceSwapper(
     private val emap: FloatArray? = if (spec.kind == SwapKind.INSWAPPER) loadEmap(modelPath) else null
     private var lastSrcIn: FloatArray? = null
     private var lastSrcOut: FloatArray? = null
+    private var lastOccMask: FloatArray? = null
 
     init {
         val names = session.inputNames.toList()
@@ -103,11 +103,15 @@ class FaceSwapper(
         var occ: FloatArray? = null
         var occSeqNs = 0L
         if (occlusionEnabled && oc != null) {
-            if (parallelOcc && reuse == null) {
+            // 核心提速优化：如果是复用帧（reuse != null），直接复用上一帧的遮挡掩码，省去 610ms 的分割模型开销
+            if (reuse != null && lastOccMask != null) {
+                occ = lastOccMask
+            } else if (parallelOcc && reuse == null) {
                 occFuture = occPool.submit(occTask)
             } else {
                 val result = occTask.call()
                 occ = result.first
+                lastOccMask = occ
                 occNs += result.second
                 occSeqNs = result.second
             }
@@ -148,6 +152,7 @@ class FaceSwapper(
             try {
                 val result = occFuture.get()
                 occ = result.first
+                lastOccMask = occ
                 occNs += result.second
             } catch (_: Exception) {
                 occ = null
@@ -234,7 +239,7 @@ class FaceSwapper(
                     val top = o00 + (o10 - o00) * ofx
                     val bottom = o01 + (o11 - o01) * ofx
                     val maskWeight = (top + (bottom - top) * ofy).coerceIn(0f, 1f)
-                    // 提高遮挡剔除阈值（从 0.02f 提高到 0.12f），防止吃东西或张嘴边缘出现半透明穿模
+                    // 提高遮挡剔除阈值（0.12f），防止吃东西或张嘴边缘出现半透明穿模
                     weight = if (maskWeight <= 0.12f) 0f else min(weight, maskWeight)
                 }
                 if (weight > 0f && n > 0) {

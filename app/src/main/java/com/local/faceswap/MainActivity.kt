@@ -188,7 +188,6 @@ class MainActivity : AppCompatActivity() {
                 engine = null
                 val eng = withContext(Dispatchers.IO) {
                     old?.close()
-                    // 用户在下拉框里选的模型（没选过就用第一个已导入的，通常是 HyperSwap 1a）
                     val saved = getSharedPreferences("faceswap", Context.MODE_PRIVATE).getString("swap_model", null)
                     val preferred = SwapModels.ALL.firstOrNull { it.id == saved && ModelStore.isInstalled(applicationContext, it) }
                         ?: SwapModels.ALL.firstOrNull { ModelStore.isInstalled(applicationContext, it) }
@@ -196,7 +195,7 @@ class MainActivity : AppCompatActivity() {
                     currentSpec = preferred
                     val models = ModelStore.prepare(applicationContext, preferred)
                     modelName = models.swapperName
-                    // 关闭 NNAPI，默认强制使用纯 CPU 6 线程（避免 NPU 算子不兼容导致的 12 秒卡死）
+                    // 强制关闭 NNAPI，纯 CPU 多线程加速（避开 NPU 算子不兼容导致的 12 秒卡死）
                     FaceSwapEngine(models, useNnapi = false)
                 }
                 engine = eng
@@ -281,12 +280,12 @@ class MainActivity : AppCompatActivity() {
         eng.setOcclusion(true)
         eng.strictMode = false
         eng.preciseLandmarks = true
-        // 关键点检测隔帧复用优化：每 6 帧精确重算一次
-        eng.refineEvery = 6
+        // 拉大关键点精细计算间隔，降低 CPU 负载
+        eng.refineEvery = 8
         eng.adaptiveRefine = true
-        eng.fullDetectEvery = 8
+        eng.fullDetectEvery = 10
         eng.temporalSmooth = true
-        // 核心提速：开启隔帧复用（每 2 帧推理一次，中间帧智能复用 + 角度防抖保护，速度翻倍且不闪烁）
+        // 每 2 帧推理一次，中间帧智能复用（防闪烁且速度翻倍）
         eng.swapEvery = 2
 
         btnStart.isEnabled = false
