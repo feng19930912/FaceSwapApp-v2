@@ -170,13 +170,13 @@ class MainActivity : AppCompatActivity() {
                 engine = null
                 val eng = withContext(Dispatchers.IO) {
                     old?.close()
-                    val preferredHyperswap = SwapModels.ALL.firstOrNull { model ->
-                        model.id == "hyperswap_1a_256" && ModelStore.isInstalled(applicationContext, model)
-                    }
-                    val inswapperFallback = SwapModels.ALL.firstOrNull { model ->
+                    val preferredInSwapper = SwapModels.ALL.firstOrNull { model ->
                         model.id == "inswapper_128_fp16" && ModelStore.isInstalled(applicationContext, model)
                     }
-                    val selectedModel = preferredHyperswap ?: inswapperFallback
+                    val fallback = SwapModels.ALL.firstOrNull { model ->
+                        model.id == "hyperswap_1a_256" && ModelStore.isInstalled(applicationContext, model)
+                    }
+                    val selectedModel = preferredInSwapper ?: fallback
                         ?: SwapModels.ALL.firstOrNull { model -> ModelStore.isInstalled(applicationContext, model) }
                         ?: SwapModels.DEFAULT
                     val models = ModelStore.prepare(applicationContext, selectedModel)
@@ -185,7 +185,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 engine = eng
                 btnStart.isEnabled = true
-                tvStatus.text = "就绪（换脸模型：$modelName，NPU/GPU 加速已启用）。先选人脸照片，再选目标照片或视频。"
+                tvStatus.text = "就绪（换脸模型：$modelName，NNAPI 加速已启用）。先选人脸照片，再选目标照片或视频。"
             } catch (e: ModelStore.MissingModelsException) {
                 val missingList = e.missing.joinToString("\n") { spec ->
                     "· ${spec.name}（${spec.label}，约 ${spec.sizeHintMb}MB 以上）"
@@ -213,12 +213,15 @@ class MainActivity : AppCompatActivity() {
 
         busy = true
         eng.resetTiming()
+        // 保留遮挡处理，避免物体/手部被换脸区域覆盖。
         eng.setOcclusion(true)
         eng.strictMode = false
-        eng.preciseLandmarks = true
+        // 轻量 5 点对齐优先；跟踪平滑仍保持开启，避免额外 2D landmark 模型拖慢视频。
+        eng.preciseLandmarks = false
         eng.refineEvery = 3
-        eng.adaptiveRefine = true
+        eng.adaptiveRefine = false
         eng.fullDetectEvery = 15
+        // 每帧更新换脸结果，避免嘴部动作因缓存复用而冻结。
         eng.swapEvery = 1
 
         btnStart.isEnabled = false
