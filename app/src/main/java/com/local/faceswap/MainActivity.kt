@@ -45,7 +45,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnImport: Button
 
     private val forceAllFaces = false
-    // 0 表示处理源视频的完整帧率，避免丢帧导致表情/遮挡物动作不连续。
     private val forceFpsCap = 0
 
     private val pickSources = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
@@ -71,9 +70,7 @@ class MainActivity : AppCompatActivity() {
             btnImport.isEnabled = false
             tvStatus.text = "正在导入模型文件…"
             try {
-                val report = withContext(Dispatchers.IO) {
-                    ModelStore.importFiles(applicationContext, uris)
-                }
+                val report = withContext(Dispatchers.IO) { ModelStore.importFiles(applicationContext, uris) }
                 tvStatus.text = report.joinToString("\n")
             } catch (e: Throwable) {
                 tvStatus.text = "导入失败：${e.message}"
@@ -87,9 +84,7 @@ class MainActivity : AppCompatActivity() {
         if (uri == null) return@registerForActivityResult
         lifecycleScope.launch {
             try {
-                val bmp = withContext(Dispatchers.IO) {
-                    ImageIO.load(this@MainActivity, uri, maxSide = 1024)
-                }
+                val bmp = withContext(Dispatchers.IO) { ImageIO.load(this@MainActivity, uri, maxSide = 1024) }
                 targetImage = bmp
                 targetVideo = null
                 btnPlay.visibility = View.GONE
@@ -107,9 +102,7 @@ class MainActivity : AppCompatActivity() {
             targetVideo = uri
             targetImage = null
             btnPlay.visibility = View.GONE
-            val frame = withContext(Dispatchers.IO) {
-                ImageIO.videoFirstFrame(this@MainActivity, uri)
-            }
+            val frame = withContext(Dispatchers.IO) { ImageIO.videoFirstFrame(this@MainActivity, uri) }
             if (frame != null) ivResult.setImageBitmap(frame) else ivResult.setImageDrawable(null)
             tvStatus.text = "目标视频已选择。点“开始换脸”。"
         }
@@ -149,7 +142,6 @@ class MainActivity : AppCompatActivity() {
         hideIfExists(R.id.btnDownloadModels)
         hideIfExists(R.id.btnBench)
         hideIfExists(R.id.spSwapModel)
-
         loadEngine()
     }
 
@@ -171,16 +163,11 @@ class MainActivity : AppCompatActivity() {
                 engine = null
                 val eng = withContext(Dispatchers.IO) {
                     old?.close()
-                    val preferredInSwapper = SwapModels.ALL.firstOrNull { model ->
-                        model.id == "inswapper_128_fp16" && ModelStore.isInstalled(applicationContext, model)
-                    }
-                    val fallback = SwapModels.ALL.firstOrNull { model ->
+                    // HyperSwap is the known-working model. Do not silently select experimental InSwapper.
+                    val preferred = SwapModels.ALL.firstOrNull { model ->
                         model.id == "hyperswap_1a_256" && ModelStore.isInstalled(applicationContext, model)
-                    }
-                    val selectedModel = preferredInSwapper ?: fallback
-                        ?: SwapModels.ALL.firstOrNull { model -> ModelStore.isInstalled(applicationContext, model) }
-                        ?: SwapModels.DEFAULT
-                    val models = ModelStore.prepare(applicationContext, selectedModel)
+                    } ?: SwapModels.DEFAULT
+                    val models = ModelStore.prepare(applicationContext, preferred)
                     modelName = models.swapperName
                     FaceSwapEngine(models, useNnapi = true)
                 }
@@ -216,10 +203,11 @@ class MainActivity : AppCompatActivity() {
         eng.resetTiming()
         eng.setOcclusion(true)
         eng.strictMode = false
-        eng.preciseLandmarks = false
-        eng.refineEvery = 3
+        eng.preciseLandmarks = true
+        eng.refineEvery = 1
         eng.adaptiveRefine = false
-        eng.fullDetectEvery = 15
+        eng.fullDetectEvery = 6
+        eng.temporalSmooth = false
         eng.swapEvery = 1
 
         btnStart.isEnabled = false
@@ -238,15 +226,7 @@ class MainActivity : AppCompatActivity() {
 
                 if (video != null) {
                     val outputFile = withContext(Dispatchers.Default) {
-                        VideoSwapProcessor.process(
-                            applicationContext,
-                            video,
-                            eng,
-                            identity,
-                            forceAllFaces,
-                            forceFpsCap,
-                            token
-                        ) { progress ->
+                        VideoSwapProcessor.process(applicationContext, video, eng, identity, forceAllFaces, forceFpsCap, token) { progress ->
                             runOnUiThread {
                                 val eta = if (progress.etaSeconds < 0) "计算中" else {
                                     "${progress.etaSeconds / 60}分${progress.etaSeconds % 60}秒"
@@ -257,9 +237,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     tvStatus.text = "正在保存到相册…"
-                    val saved = withContext(Dispatchers.IO) {
-                        ImageIO.saveVideoToGallery(applicationContext, outputFile)
-                    }
+                    val saved = withContext(Dispatchers.IO) { ImageIO.saveVideoToGallery(applicationContext, outputFile) }
                     lastVideoUri = saved
                     btnPlay.visibility = View.VISIBLE
                     val seconds = (SystemClock.elapsedRealtime() - startTime) / 1000
