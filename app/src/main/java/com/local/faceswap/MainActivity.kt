@@ -163,7 +163,6 @@ class MainActivity : AppCompatActivity() {
                 engine = null
                 val eng = withContext(Dispatchers.IO) {
                     old?.close()
-                    // HyperSwap is the known-working model. Do not silently select experimental InSwapper.
                     val preferred = SwapModels.ALL.firstOrNull { model ->
                         model.id == "hyperswap_1a_256" && ModelStore.isInstalled(applicationContext, model)
                     } ?: SwapModels.DEFAULT
@@ -204,8 +203,9 @@ class MainActivity : AppCompatActivity() {
         eng.setOcclusion(true)
         eng.strictMode = false
         eng.preciseLandmarks = true
-        eng.refineEvery = 1
-        eng.adaptiveRefine = false
+        // Run the expensive 2D landmark refiner every fifth frame; detector landmarks are still refreshed each frame.
+        eng.refineEvery = 5
+        eng.adaptiveRefine = true
         eng.fullDetectEvery = 6
         eng.temporalSmooth = false
         eng.swapEvery = 1
