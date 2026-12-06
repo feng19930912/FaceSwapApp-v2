@@ -45,6 +45,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnImport: Button
 
     private val forceAllFaces = false
+    private val forceFpsCap = 10
     private val forceFpsCap = 15
 
     private val pickSources = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
@@ -52,7 +53,7 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             try {
                 val loaded = withContext(Dispatchers.IO) {
-                    uris.map { ImageIO.load(this@MainActivity, it, maxSide = 1024) }
+                    uris.map { uri -> ImageIO.load(this@MainActivity, uri, maxSide = 1024) }
                 }
                 sources = loaded
                 sourceIdentity = null
@@ -70,7 +71,9 @@ class MainActivity : AppCompatActivity() {
             btnImport.isEnabled = false
             tvStatus.text = "正在导入模型文件…"
             try {
-                val report = withContext(Dispatchers.IO) { ModelStore.importFiles(applicationContext, uris) }
+                val report = withContext(Dispatchers.IO) {
+                    ModelStore.importFiles(applicationContext, uris)
+                }
                 tvStatus.text = report.joinToString("\n")
             } catch (e: Throwable) {
                 tvStatus.text = "导入失败：${e.message}"
@@ -102,7 +105,9 @@ class MainActivity : AppCompatActivity() {
             targetVideo = uri
             targetImage = null
             btnPlay.visibility = View.GONE
-            val frame = withContext(Dispatchers.IO) { ImageIO.videoFirstFrame(this@MainActivity, uri) }
+            val frame = withContext(Dispatchers.IO) {
+                ImageIO.videoFirstFrame(this@MainActivity, uri)
+            }
             if (frame != null) ivResult.setImageBitmap(frame) else ivResult.setImageDrawable(null)
             tvStatus.text = "目标视频已选择。点“开始换脸”。"
         }
@@ -162,17 +167,26 @@ class MainActivity : AppCompatActivity() {
                 engine = null
                 val eng = withContext(Dispatchers.IO) {
                     old?.close()
-                    val available = SwapModels.ALL.firstOrNull { ModelStore.isInstalled(applicationContext, it) } ?: SwapModels.DEFAULT
-                    val models = ModelStore.prepare(applicationContext, available)
+                    val preferredHyperswap = SwapModels.ALL.firstOrNull { model ->
+                        model.id == "hyperswap_1a_256" &&
+                            ModelStore.isInstalled(applicationContext, model)
+                    }
+                    val inswapperFallback = SwapModels.ALL.first { model ->
+                        model.id == "inswapper_128_fp16"
+                    }
+                    val selectedModel = preferredHyperswap ?: inswapperFallback
+                    val models = ModelStore.prepare(applicationContext, selectedModel)
                     modelName = models.swapperName
-                    FaceSwapEngine(models, useNnapi = false)
+                    FaceSwapEngine(models, useNnapi = true)
                 }
                 engine = eng
                 btnStart.isEnabled = true
-                tvStatus.text = "就绪（换脸模型：$modelName）。先选人脸照片，再选目标照片或视频。"
+                tvStatus.text = "就绪（换脸模型：$modelName，NPU/GPU 加速已启用）。先选人脸照片，再选目标照片或视频。"
             } catch (e: ModelStore.MissingModelsException) {
-                val list = e.missing.joinToString("\n") { "· ${it.name}（${it.label}，约 ${it.sizeHintMb}MB 以上）" }
-                tvStatus.text = "还缺少这些模型：\n$list\n\n请用“导入模型文件”选择手机里已下好的 .onnx。"
+                val missingList = e.missing.joinToString("\n") { spec ->
+                    "· ${spec.name}（${spec.label}，约 ${spec.sizeHintMb}MB 以上）"
+                }
+                tvStatus.text = "还缺少这些模型：\n$missingList\n\n请用“导入模型文件”选择手机里已下载的 .onnx。"
             } catch (e: Throwable) {
                 val msg = e.message ?: e.javaClass.simpleName
                 tvStatus.text = "模型加载失败：$msg"
@@ -195,7 +209,7 @@ class MainActivity : AppCompatActivity() {
 
         busy = true
         eng.resetTiming()
-        eng.setOcclusion(false)
+        eng.setOcclusion(true)
         eng.strictMode = false
         eng.preciseLandmarks = true
         eng.refineEvery = 3
@@ -204,16 +218,16 @@ class MainActivity : AppCompatActivity() {
         eng.swapEvery = 1
 
         btnStart.isEnabled = false
-        btnStop.visibility = if (vid != null) View.VISIBLE else View.GONE
+        btnStop.visibility = if (video != null) View.VISIBLE else View.GONE
         btnPlay.visibility = View.GONE
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         lifecycleScope.launch {
             try {
-                val t0 = SystemClock.elapsedRealtime()
+                val startTime = SystemClock.elapsedRealtime()
                 val identity: SourceIdentity = sourceIdentity ?: withContext(Dispatchers.Default) {
                     withContext(Dispatchers.Main) { tvStatus.text = "正在分析人脸照片…" }
-                    eng.buildSource(srcPhotos)
+                    eng.buildSource(sourcePhotos)
                 }
                 sourceIdentity = identity
 
@@ -227,7 +241,9 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     tvStatus.text = "正在保存到相册…"
-                    val saved = withContext(Dispatchers.IO) { ImageIO.saveVideoToGallery(applicationContext, file) }
+                    val saved = withContext(Dispatchers.IO) {
+                        ImageIO.saveVideoToGallery(applicationContext, outputFile)
+                    }
                     lastVideoUri = saved
                     btnPlay.visibility = View.VISIBLE
                     val secs = (SystemClock.elapsedRealtime() - t0) / 1000
@@ -239,9 +255,10 @@ class MainActivity : AppCompatActivity() {
                         ImageIO.saveToGallery(applicationContext, r.bitmap)
                         r
                     }
-                    val secs = (SystemClock.elapsedRealtime() - t0) / 1000.0
+                    val seconds = (SystemClock.elapsedRealtime() - startTime) / 1000.0
                     ivResult.setImageBitmap(result.bitmap)
-                    tvStatus.text = "完成：换了 ${result.facesSwapped} 张；身份取自 ${identity.photosUsed}/${identity.photosTotal} 张照片；用时 ${"%.1f".format(secs)} 秒。\n已保存到相册 Pictures/FaceSwap。"
+                    tvStatus.text = "完成：换了 ${result.facesSwapped} 张；身份取自 ${identity.photosUsed}/${identity.photosTotal} 张照片；" +
+                        "用时 ${"%.1f".format(seconds)} 秒。\n已保存到相册 Pictures/FaceSwap。"
                 }
             } catch (e: Throwable) {
                 tvStatus.text = "处理出错：${e.javaClass.simpleName}: ${e.message}"
@@ -257,22 +274,24 @@ class MainActivity : AppCompatActivity() {
     private fun thermalText(): String {
         val parts = ArrayList<String>()
         try {
-            val i = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-            val t = i?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1) ?: -1
-            if (t > 0) parts.add("电池温度 ${"%.1f".format(t / 10.0)}°C")
-        } catch (_: Throwable) {}
+            val battery = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val temperature = battery?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1) ?: -1
+            if (temperature > 0) parts.add("电池温度 ${"%.1f".format(temperature / 10.0)}°C")
+        } catch (_: Throwable) {
+        }
         if (Build.VERSION.SDK_INT >= 29) {
             try {
-                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-                val name = when (pm.currentThermalStatus) {
+                val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+                val status = when (powerManager.currentThermalStatus) {
                     0 -> "正常"
                     1 -> "轻度发热"
                     2 -> "中度发热（已降频）"
                     3 -> "严重发热（明显降频）"
                     else -> "危险发热（强烈降频）"
                 }
-                parts.add("系统温控：$name")
-            } catch (_: Throwable) {}
+                parts.add("系统温控：$status")
+            } catch (_: Throwable) {
+            }
         }
         return if (parts.isEmpty()) "" else parts.joinToString("，")
     }
