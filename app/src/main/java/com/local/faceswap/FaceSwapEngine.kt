@@ -11,7 +11,7 @@ class SwapResult(val bitmap: Bitmap, val facesFound: Int, val facesSwapped: Int,
 
 class SourceIdentity(val embedding: FloatArray, val photosUsed: Int, val photosTotal: Int)
 
-/** 视频里“要换的那个人”的跟踪状态。 */
+/** 视���里“要换的那个人”的跟踪状态。 */
 class VideoTracker {
     var prevKps: FloatArray? = null
     var prevScore: Float = 1f
@@ -150,14 +150,9 @@ class FaceSwapEngine(models: ModelStore.Models, useNnapi: Boolean = false) {
         val chosen = pick.first
         val matched = pick.second
         val refined = refineTracked(frame, chosen, tracker, matched)
+        // 轻度平滑，只抑制检测噪声；当前帧占主导，避免表情/遮挡物动作滞后。
         val kps = if (matched && prev != null) {
-            val currentCenter = FacePose.center(refined.kps)
-            val previousCenter = FacePose.center(prev)
-            if (dist(currentCenter, previousCenter) < 2f) {
-                prev.copyOf()
-            } else {
-                FloatArray(10) { i -> refined.kps[i] * 0.4f + prev[i] * 0.6f }
-            }
+            FloatArray(10) { i -> refined.kps[i] * 0.85f + prev[i] * 0.15f }
         } else {
             refined.kps
         }
@@ -182,7 +177,7 @@ class FaceSwapEngine(models: ModelStore.Models, useNnapi: Boolean = false) {
             ) cached else null
             val result = swapper.swapFace(
                 frame, out, tf, source.embedding, faces.filter { it !== chosen }, g,
-                if (usePrevCrop) cached else null, 0.7f, reuse
+                if (usePrevCrop) cached else null, 0.85f, reuse
             )
             if (reuse != null) {
                 tracker.sinceSwap++

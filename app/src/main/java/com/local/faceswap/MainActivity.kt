@@ -45,7 +45,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnImport: Button
 
     private val forceAllFaces = false
-    private val forceFpsCap = 10
+    // 0 表示处理源视频的完整帧率，避免丢帧导致表情/遮挡物动作不连续。
+    private val forceFpsCap = 0
 
     private val pickSources = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         if (uris.isEmpty()) return@registerForActivityResult
@@ -213,15 +214,12 @@ class MainActivity : AppCompatActivity() {
 
         busy = true
         eng.resetTiming()
-        // 保留遮挡处理，避免物体/手部被换脸区域覆盖。
         eng.setOcclusion(true)
         eng.strictMode = false
-        // 轻量 5 点对齐优先；跟踪平滑仍保持开启，避免额外 2D landmark 模型拖慢视频。
         eng.preciseLandmarks = false
         eng.refineEvery = 3
         eng.adaptiveRefine = false
         eng.fullDetectEvery = 15
-        // 每帧更新换脸结果，避免嘴部动作因缓存复用而冻结。
         eng.swapEvery = 1
 
         btnStart.isEnabled = false
