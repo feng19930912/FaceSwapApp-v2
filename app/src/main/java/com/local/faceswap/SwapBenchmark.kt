@@ -9,9 +9,17 @@ import kotlin.random.Random
 object SwapBenchmark {
     class Result(val loadSeconds: Double, val avgMs: Double, val firstMs: Double)
 
-    fun run(env: OrtEnvironment, modelPath: String, spec: SwapModelSpec, nnapi: Boolean, runs: Int = 4): Result {
+    fun run(
+        env: OrtEnvironment,
+        modelPath: String,
+        spec: SwapModelSpec,
+        nnapi: Boolean,
+        runs: Int = 4,
+        threads: Int = 6,
+        cpuDisabled: Boolean = false
+    ): Result {
         val t0 = System.nanoTime()
-        val session = env.createSession(modelPath, Ort.options(nnapi))
+        val session = env.createSession(modelPath, Ort.options(nnapi, threads, cpuDisabled))
         try {
             val loadS = (System.nanoTime() - t0) / 1e9
             val names = session.inputNames.toList()

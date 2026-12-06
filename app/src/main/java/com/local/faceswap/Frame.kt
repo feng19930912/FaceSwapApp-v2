@@ -31,12 +31,19 @@ object Ort {
      * nnapi=true 时让手机的 NPU/GPU 参与计算（FP16）。可能更快，也可能某些算子不支持而变慢或出错，
      * 所以只给换脸模型用，并且默认关闭，由界面上的开关控制。
      */
-    fun options(nnapi: Boolean = false): OrtSession.SessionOptions = OrtSession.SessionOptions().apply {
-        setIntraOpNumThreads(6)
+    fun options(
+        nnapi: Boolean = false,
+        threads: Int = 6,
+        cpuDisabled: Boolean = false
+    ): OrtSession.SessionOptions = OrtSession.SessionOptions().apply {
+        setIntraOpNumThreads(threads)
         setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
         if (nnapi) {
             try {
-                addNnapi(java.util.EnumSet.of(ai.onnxruntime.providers.NNAPIFlags.USE_FP16))
+                val flags = java.util.EnumSet.of(ai.onnxruntime.providers.NNAPIFlags.USE_FP16)
+                // cpuDisabled：只允许 NPU/GPU 等加速器，不让 NNAPI 退回它自带的（很慢的）CPU 实现
+                if (cpuDisabled) flags.add(ai.onnxruntime.providers.NNAPIFlags.CPU_DISABLED)
+                addNnapi(flags)
             } catch (e: Exception) {
                 // 这台手机/这个版本不支持就退回 CPU
             }

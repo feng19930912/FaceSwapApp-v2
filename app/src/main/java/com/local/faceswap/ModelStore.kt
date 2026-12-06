@@ -20,7 +20,9 @@ object ModelStore {
         Spec("det_10g.onnx", "maze/faceX", 10_000_000L, true, "人脸检测"),
         Spec("w600k_r50.onnx", "maze/faceX", 100_000_000L, true, "人脸识别"),
         Spec("xseg_1.onnx", "facefusion/models-3.1.0", 50_000_000L, false, "遮挡分割"),
-        Spec("2dfan4.onnx", "facefusion/models-3.0.0", 50_000_000L, false, "高精度关键点")
+        Spec("2dfan4.onnx", "facefusion/models-3.0.0", 50_000_000L, false, "高精度关键点"),
+        // bisenet_resnet_18 或 bisenet_resnet_34 都行，导入时统一存成 bisenet.onnx
+        Spec("bisenet.onnx", "facefusion/models-3.1.0", 10_000_000L, false, "脸部区域分割（嘴里有东西时保留原图）")
     )
 
     fun swapSpec(m: SwapModelSpec) = Spec(m.file, m.repo, m.minBytes, true, "换脸 ${m.id}")
@@ -33,7 +35,8 @@ object ModelStore {
         val swapper: File,
         val swap: SwapModelSpec,
         val occluder: File?,
-        val landmarker: File?
+        val landmarker: File?,
+        val parser: File? = null
     ) {
         val swapperName: String get() = swap.id
     }
@@ -71,7 +74,8 @@ object ModelStore {
             File(d, swap.file),
             swap,
             optional("xseg_1.onnx"),
-            optional("2dfan4.onnx")
+            optional("2dfan4.onnx"),
+            optional("bisenet.onnx")
         )
     }
 
@@ -82,6 +86,7 @@ object ModelStore {
             n.contains("w600k") -> "w600k_r50.onnx"
             n.contains("xseg") -> "xseg_1.onnx"
             n.contains("2dfan4") -> "2dfan4.onnx"
+            n.contains("bisenet") -> "bisenet.onnx"
             n.contains("inswapper") -> "inswapper_128_fp16.onnx"
             n.contains("hyperswap") -> {
                 val m = Regex("hyperswap_?(1[abc])").find(n)

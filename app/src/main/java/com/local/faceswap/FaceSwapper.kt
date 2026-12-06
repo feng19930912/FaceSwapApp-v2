@@ -27,6 +27,7 @@ class FaceSwapper(
     var occNs = 0L
     var calls = 0
     var occluder: FaceOccluder? = null
+    var regionParser: FaceParser? = null
     var occlusionEnabled = true
     var parallelOcc = false
     private val occPool = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
@@ -91,6 +92,11 @@ class FaceSwapper(
         val occTask = java.util.concurrent.Callable<Pair<FloatArray, Long>> {
             val start = System.nanoTime()
             val mask = oc!!.mask(occCrop)
+            // 脸部区域遮罩：嘴里面（食物/牙齿/舌头）、眼镜、头发保留原图，两个遮罩取较小值
+            val region = regionParser?.mask(occCrop)
+            if (region != null && region.size == mask.size) {
+                for (i in mask.indices) if (region[i] < mask[i]) mask[i] = region[i]
+            }
             Pair(mask, System.nanoTime() - start)
         }
         var occFuture: java.util.concurrent.Future<Pair<FloatArray, Long>>? = null

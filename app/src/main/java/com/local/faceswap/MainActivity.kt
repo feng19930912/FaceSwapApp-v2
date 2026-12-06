@@ -13,8 +13,11 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.view.View
 import android.view.WindowManager
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.ImageView
+import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -32,6 +35,7 @@ class MainActivity : AppCompatActivity() {
     private var targetVideo: Uri? = null
     private var engine: FaceSwapEngine? = null
     private var modelName: String = ""
+    private var currentSpec: SwapModelSpec = SwapModels.DEFAULT
     private var busy = false
     private var cancelToken: CancelToken? = null
     private var lastVideoUri: Uri? = null
@@ -43,6 +47,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnStop: Button
     private lateinit var btnPlay: Button
     private lateinit var btnImport: Button
+    private lateinit var btnBench: Button
 
     private val forceAllFaces = false
     private val forceFpsCap = 30
@@ -119,6 +124,7 @@ class MainActivity : AppCompatActivity() {
         btnStop = findViewById(R.id.btnStop)
         btnPlay = findViewById(R.id.btnPlay)
         btnImport = findViewById(R.id.btnImportModels)
+        btnBench = findViewById(R.id.btnBench)
 
         findViewById<Button>(R.id.btnSelectSource).setOnClickListener { pickSources.launch("image/*") }
         findViewById<Button>(R.id.btnSelectTarget).setOnClickListener { pickTarget.launch("image/*") }
@@ -140,9 +146,28 @@ class MainActivity : AppCompatActivity() {
         hideIfExists(R.id.cbSkip)
         hideIfExists(R.id.cbNnapi)
         hideIfExists(R.id.btnDownloadModels)
-        hideIfExists(R.id.btnBench)
-        hideIfExists(R.id.spSwapModel)
+        findViewById<Button>(R.id.btnBench).setOnClickListener { runBenchmark() }
         loadEngine()
+    }
+
+    /** 换脸模型下拉框：列出已导入的换脸模型，选了就保存并重新加载。 */
+    private fun refreshModelSpinner() {
+        val sp = findViewById<Spinner>(R.id.spSwapModel) ?: return
+        val installed = SwapModels.ALL.filter { ModelStore.isInstalled(applicationContext, it) }
+        sp.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, installed.map { it.label })
+        val idx = installed.indexOfFirst { it.id == currentSpec.id }
+        if (idx >= 0) sp.setSelection(idx, false)
+        sp.visibility = if (installed.size > 1) View.VISIBLE else View.GONE
+        sp.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val spec = installed.getOrNull(position) ?: return
+                if (spec.id == currentSpec.id || busy) return
+                getSharedPreferences("faceswap", Context.MODE_PRIVATE).edit().putString("swap_model", spec.id).apply()
+                loadEngine()
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
     }
 
     private fun hideIfExists(id: Int) {
@@ -163,16 +188,21 @@ class MainActivity : AppCompatActivity() {
                 engine = null
                 val eng = withContext(Dispatchers.IO) {
                     old?.close()
-                    val preferred = SwapModels.ALL.firstOrNull { model ->
-                        model.id == "hyperswap_1a_256" && ModelStore.isInstalled(applicationContext, model)
-                    } ?: SwapModels.DEFAULT
+                    // 用户在下拉框里选的模型（没选过就用第一个已导入的，通常是 HyperSwap 1a）
+                    val saved = getSharedPreferences("faceswap", Context.MODE_PRIVATE).getString("swap_model", null)
+                    val preferred = SwapModels.ALL.firstOrNull { it.id == saved && ModelStore.isInstalled(applicationContext, it) }
+                        ?: SwapModels.ALL.firstOrNull { ModelStore.isInstalled(applicationContext, it) }
+                        ?: SwapModels.DEFAULT
+                    currentSpec = preferred
                     val models = ModelStore.prepare(applicationContext, preferred)
                     modelName = models.swapperName
                     FaceSwapEngine(models, useNnapi = true)
                 }
                 engine = eng
+                refreshModelSpinner()
                 btnStart.isEnabled = true
-                tvStatus.text = "就绪（换脸模型：$modelName，NNAPI 加速已启用）。先选人脸照片，再选目标照片或视频。"
+                val parserText = if (eng.hasParser) "嘴内保留：已启用" else "嘴内保留：未启用（没导入 bisenet 模型）"
+                tvStatus.text = "就绪（换脸模型：$modelName，NNAPI 加速已启用，$parserText）。先选人脸照片，再选目标照片或视频。"
             } catch (e: ModelStore.MissingModelsException) {
                 val missingList = e.missing.joinToString("\n") { spec ->
                     "· ${spec.name}（${spec.label}，约 ${spec.sizeHintMb}MB 以上）"
@@ -181,6 +211,53 @@ class MainActivity : AppCompatActivity() {
             } catch (e: Throwable) {
                 val msg = e.message ?: e.javaClass.simpleName
                 tvStatus.text = "模型加载失败：$msg"
+            }
+        }
+    }
+
+    /** 测速：用随机数据，分别测 CPU 6线程、CPU 4线程、NNAPI、NNAPI（禁用自带CPU）下换脸模型单次推理要多久。 */
+    private fun runBenchmark() {
+        if (busy) return
+        val spec = currentSpec
+        if (!ModelStore.isInstalled(applicationContext, spec)) {
+            Toast.makeText(this, "还没导入换脸模型 ${spec.file}", Toast.LENGTH_SHORT).show()
+            return
+        }
+        busy = true
+        btnStart.isEnabled = false
+        btnBench.isEnabled = false
+        val path = java.io.File(ModelStore.dir(applicationContext), spec.file).absolutePath
+
+        class Case(val label: String, val nnapi: Boolean, val threads: Int, val cpuDisabled: Boolean)
+        val cases = listOf(
+            Case("CPU 6线程（现在用的线程数）", false, 6, false),
+            Case("CPU 4线程", false, 4, false),
+            Case("NNAPI 加速（现在用的）", true, 6, false),
+            Case("NNAPI 只用加速器（禁用自带CPU）", true, 6, true)
+        )
+
+        lifecycleScope.launch {
+            val report = StringBuilder("换脸模型 ${spec.id} 单次推理测速：\n")
+            val env = ai.onnxruntime.OrtEnvironment.getEnvironment()
+            try {
+                for (c in cases) {
+                    tvStatus.text = "$report\n正在测：${c.label}…（加载模型可能要几十秒，请别退出）"
+                    val line = withContext(Dispatchers.Default) {
+                        try {
+                            val r = SwapBenchmark.run(env, path, spec, c.nnapi, 4, c.threads, c.cpuDisabled)
+                            "${c.label}：加载 ${"%.1f".format(r.loadSeconds)} 秒，首次 ${r.firstMs.toInt()}ms，之后平均 ${r.avgMs.toInt()}ms"
+                        } catch (e: Throwable) {
+                            "${c.label}：失败（${e.javaClass.simpleName}: ${e.message}）"
+                        }
+                    }
+                    report.append(line).append('\n')
+                    tvStatus.text = report.toString()
+                }
+                tvStatus.text = report.toString() + "\n测完了，把这几行截图发给我。"
+            } finally {
+                busy = false
+                btnStart.isEnabled = true
+                btnBench.isEnabled = true
             }
         }
     }

@@ -33,14 +33,17 @@ class FaceSwapEngine(models: ModelStore.Models, useNnapi: Boolean = false) {
     private val swapper = FaceSwapper(env, models.swapper.absolutePath, useNnapi, models.swap)
     private val occluder: FaceOccluder? = models.occluder?.let { FaceOccluder(env, it.absolutePath) }
     private val landmarker: FaceLandmarker? = models.landmarker?.let { FaceLandmarker(env, it.absolutePath) }
+    private val parser: FaceParser? = models.parser?.let { FaceParser(env, it.absolutePath) }
 
     init {
         swapper.occluder = occluder
+        swapper.regionParser = parser
         swapper.parallelOcc = useNnapi
     }
 
     val hasOccluder: Boolean get() = occluder != null
     val hasLandmarker: Boolean get() = landmarker != null
+    val hasParser: Boolean get() = parser != null
     var strictMode: Boolean = false
     var preciseLandmarks: Boolean = true
     var refineEvery: Int = 1
@@ -264,6 +267,7 @@ class FaceSwapEngine(models: ModelStore.Models, useNnapi: Boolean = false) {
         arcFace.close()
         occluder?.close()
         landmarker?.close()
+        parser?.close()
         swapper.close()
     }
 }
