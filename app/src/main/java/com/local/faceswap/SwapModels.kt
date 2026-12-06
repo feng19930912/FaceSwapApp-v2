@@ -2,7 +2,6 @@ package com.local.faceswap
 
 enum class SwapKind { HYPERSWAP, INSWAPPER }
 
-/** 一个可选的换脸模型。HYPERSWAP：256 输入、[-1,1]；INSWAPPER：128 输入、[0,1]，身份向量要先乘模型自带的 emap 矩阵。 */
 class SwapModelSpec(
     val id: String,
     val file: String,
