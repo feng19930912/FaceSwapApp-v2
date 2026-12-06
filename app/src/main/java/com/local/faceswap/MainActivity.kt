@@ -196,13 +196,14 @@ class MainActivity : AppCompatActivity() {
                     currentSpec = preferred
                     val models = ModelStore.prepare(applicationContext, preferred)
                     modelName = models.swapperName
-                    FaceSwapEngine(models, useNnapi = true)
+                    // 关闭 NNAPI，默认强制使用纯 CPU 6 线程（避免 NPU 算子不兼容导致的 12 秒卡死）
+                    FaceSwapEngine(models, useNnapi = false)
                 }
                 engine = eng
                 refreshModelSpinner()
                 btnStart.isEnabled = true
                 val parserText = if (eng.hasParser) "嘴内保留：已启用" else "嘴内保留：未启用（没导入 bisenet 模型）"
-                tvStatus.text = "就绪（换脸模型：$modelName，NNAPI 加速已启用，$parserText）。先选人脸照片，再选目标照片或视频。"
+                tvStatus.text = "就绪（换脸模型：$modelName，纯 CPU 多线程加速已启用，$parserText）。先选人脸照片，再选目标照片或视频。"
             } catch (e: ModelStore.MissingModelsException) {
                 val missingList = e.missing.joinToString("\n") { spec ->
                     "· ${spec.name}（${spec.label}，约 ${spec.sizeHintMb}MB 以上）"
@@ -232,7 +233,7 @@ class MainActivity : AppCompatActivity() {
         val cases = listOf(
             Case("CPU 6线程（现在用的线程数）", false, 6, false),
             Case("CPU 4线程", false, 4, false),
-            Case("NNAPI 加速（现在用的）", true, 6, false),
+            Case("NNAPI 加速", true, 6, false),
             Case("NNAPI 只用加速器（禁用自带CPU）", true, 6, true)
         )
 
@@ -280,12 +281,13 @@ class MainActivity : AppCompatActivity() {
         eng.setOcclusion(true)
         eng.strictMode = false
         eng.preciseLandmarks = true
-        // Run the expensive 2D landmark refiner every fifth frame; detector landmarks are still refreshed each frame.
-        eng.refineEvery = 5
+        // 关键点检测隔帧复用优化：每 6 帧精确重算一次
+        eng.refineEvery = 6
         eng.adaptiveRefine = true
-        eng.fullDetectEvery = 6
-        eng.temporalSmooth = false
-        eng.swapEvery = 1
+        eng.fullDetectEvery = 8
+        eng.temporalSmooth = true
+        // 核心提速：开启隔帧复用（每 2 帧推理一次，中间帧智能复用 + 角度防抖保护，速度翻倍且不闪烁）
+        eng.swapEvery = 2
 
         btnStart.isEnabled = false
         btnStop.visibility = if (video != null) View.VISIBLE else View.GONE

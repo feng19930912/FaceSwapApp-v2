@@ -18,8 +18,8 @@ class FaceSwapper(
     private val session = env.createSession(modelPath, Ort.options(useNnapi))
 
     // 对齐时各关键点的权重：左眼、右眼、鼻尖、左嘴角、右嘴角。
-    // 嘴角会随表情、说话、嘴里有东西而移动，权重调低，裁剪就不会跟着嘴角晃。
-    private val ALIGN_WEIGHTS = floatArrayOf(1f, 1f, 1f, 0.4f, 0.4f)
+    // 嘴角权重调低，防止吃东西或说话时画面跟着嘴角晃动。
+    private val ALIGN_WEIGHTS = floatArrayOf(1f, 1f, 1f, 0.35f, 0.35f)
 
     var warpNs = 0L
     var inferNs = 0L
@@ -234,8 +234,8 @@ class FaceSwapper(
                     val top = o00 + (o10 - o00) * ofx
                     val bottom = o01 + (o11 - o01) * ofx
                     val maskWeight = (top + (bottom - top) * ofy).coerceIn(0f, 1f)
-                    // 被判为遮挡的地方完全保留原图，不再留 15% 的换脸透出（那就是半透明穿模）
-                    weight = if (maskWeight <= 0.02f) 0f else min(weight, maskWeight)
+                    // 提高遮挡剔除阈值（从 0.02f 提高到 0.12f），防止吃东西或张嘴边缘出现半透明穿模
+                    weight = if (maskWeight <= 0.12f) 0f else min(weight, maskWeight)
                 }
                 if (weight > 0f && n > 0) {
                     val tdx = x - tc[0]
