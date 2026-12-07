@@ -1,30 +1,42 @@
 package com.local.faceswap
 
-enum class SwapKind { HYPERSWAP, INSWAPPER }
+enum class SwapKind {
+    INSWAPPER,
+    SIMSWAP
+}
 
-class SwapModelSpec(
+data class SwapModelSpec(
     val id: String,
+    val name: String,
+    val label: String,
     val file: String,
-    val repo: String,
-    val minBytes: Long,
     val size: Int,
     val kind: SwapKind,
-    val label: String
+    val sizeHintMb: Int
 )
 
 object SwapModels {
-    val ALL = listOf(
-        SwapModelSpec("hyperswap_1a_256", "hyperswap_1a_256.onnx", "facefusion/models-3.3.0", 300_000_000L, 256,
-            SwapKind.HYPERSWAP, "HyperSwap 1a（256，约403MB，画质好、较慢，默认）"),
-        SwapModelSpec("hyperswap_1b_256", "hyperswap_1b_256.onnx", "facefusion/models-3.3.0", 300_000_000L, 256,
-            SwapKind.HYPERSWAP, "HyperSwap 1b（256，约403MB，同系列另一版本）"),
-        SwapModelSpec("hyperswap_1c_256", "hyperswap_1c_256.onnx", "facefusion/models-3.3.0", 300_000_000L, 256,
-            SwapKind.HYPERSWAP, "HyperSwap 1c（256，约403MB，同系列另一版本）"),
-        SwapModelSpec("inswapper_128_fp16", "inswapper_128_fp16.onnx", "facefusion/models-3.0.0", 270_000_000L, 128,
-            SwapKind.INSWAPPER, "InSwapper 128 fp16（128，约278MB，更快、画面偏软，试验）")
+    val INSWAPPER_128 = SwapModelSpec(
+        id = "inswapper_128",
+        name = "InSwapper 128",
+        label = "InSwapper 128 (经典全精度)",
+        file = "inswapper_128.onnx",
+        size = 128,
+        kind = SwapKind.INSWAPPER,
+        sizeHintMb = 520
     )
 
-    val DEFAULT = ALL[0]
+    val SIMSWAP_224 = SwapModelSpec(
+        id = "simswap_224",
+        name = "SimSwap 224",
+        label = "SimSwap 224 (轻量高效端侧版)",
+        file = "simswap_224.onnx",
+        size = 224,
+        kind = SwapKind.SIMSWAP,
+        sizeHintMb = 100
+    )
 
-    fun byId(id: String?): SwapModelSpec = ALL.firstOrNull { it.id == id } ?: DEFAULT
+    val DEFAULT = SIMSWAP_224
+
+    val ALL = listOf(SIMSWAP_224, INSWAPPER_128)
 }

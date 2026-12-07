@@ -17,8 +17,8 @@ class FaceSwapper(
 ) {
     private val session = env.createSession(modelPath, Ort.options(useNnapi))
 
-    // 对齐时各关键点的权重：嘴角权重调低，防止吃东西或说话时画面跟着嘴角晃动
-    private val ALIGN_WEIGHTS = floatArrayOf(1f, 1f, 1f, 0.35f, 0.35f)
+    // 对齐关键点权重：适应 224 分辨率
+    private val ALIGN_WEIGHTS = floatArrayOf(1f, 1f, 1f, 0.4f, 0.4f)
 
     var warpNs = 0L
     var inferNs = 0L
@@ -36,37 +36,11 @@ class FaceSwapper(
     private val sourceName: String
     private val targetName: String
     private val size = spec.size
-    private val emap: FloatArray? = if (spec.kind == SwapKind.INSWAPPER) loadEmap(modelPath) else null
-    private var lastSrcIn: FloatArray? = null
-    private var lastSrcOut: FloatArray? = null
-    private var lastOccMask: FloatArray? = null
 
     init {
         val names = session.inputNames.toList()
-        sourceName = names.firstOrNull { it.contains("source", ignoreCase = true) } ?: names[0]
-        targetName = names.firstOrNull { it.contains("target", ignoreCase = true) } ?: names[1]
-    }
-
-    private fun loadEmap(path: String): FloatArray {
-        val tensor = OnnxInitializer.readLast(java.io.File(path))
-        if (tensor.data.size != 512 * 512) {
-            throw IllegalStateException("InSwapper 的身份转换矩阵大小不对（${tensor.data.size}），这个模型文件可能不是 inswapper_128")
-        }
-        return tensor.data
-    }
-
-    private fun sourceVector(embedding: FloatArray): FloatArray {
-        val matrix = emap ?: return embedding
-        if (lastSrcIn === embedding) return lastSrcOut!!
-        val output = FloatArray(512)
-        for (i in 0 until 512) {
-            val value = embedding[i]
-            val row = i * 512
-            for (j in 0 until 512) output[j] += value * matrix[row + j]
-        }
-        lastSrcIn = embedding
-        lastSrcOut = output
-        return output
+        sourceName = names.firstOrNull { it.contains("source", ignoreCase = true) || it.contains("id", ignoreCase = true) } ?: names[0]
+        targetName = names.firstOrNull { it.contains("target", ignoreCase = true) || it.contains("image", ignoreCase = true) } ?: names[1]
     }
 
     fun swapFace(
@@ -81,37 +55,40 @@ class FaceSwapper(
         reuse: FloatArray? = null
     ): FloatArray {
         val t0 = System.nanoTime()
-        val aff = Align.estimate(face.kps, Align.ARCFACE_128, size, ALIGN_WEIGHTS)
+        val arcfaceTemplate = if (size == 224) Align.ARCFACE_128 else Align.ARCFACE_128
+        val aff = Align.estimate(face.kps, arcfaceTemplate, size, ALIGN_WEIGHTS)
         val inv = aff.inverse()
         val crop = Align.warp(frame, inv, size)
+        
+        // SimSwap 使用 [-1, 1] 归一化通道 (CHW)，InSwapper 使用 [0, 1]
         val chw = if (spec.kind == SwapKind.INSWAPPER) Align.toCHW01(crop, size) else Align.toCHW(crop, size)
+        
         val oc = occluder
         val occCrop: FloatArray = if (occlusionEnabled && oc != null && size != 256) {
             Align.warp(frame, Align.estimate(face.kps, Align.ARCFACE_128, 256, ALIGN_WEIGHTS).inverse(), 256)
         } else crop
+
         val occTask = java.util.concurrent.Callable<Pair<FloatArray, Long>> {
             val start = System.nanoTime()
             val mask = oc!!.mask(occCrop)
-            // 脸部区域遮罩：嘴里面（食物/牙齿/舌头）、眼镜、头发保留原图，两个遮罩取较小值
             val region = regionParser?.mask(occCrop)
             if (region != null && region.size == mask.size) {
-                for (i in mask.indices) if (region[i] < mask[i]) mask[i] = region[i]
+                for (i in mask.indices) {
+                    if (region[i] < mask[i]) mask[i] = region[i]
+                }
             }
             Pair(mask, System.nanoTime() - start)
         }
+
         var occFuture: java.util.concurrent.Future<Pair<FloatArray, Long>>? = null
         var occ: FloatArray? = null
         var occSeqNs = 0L
         if (occlusionEnabled && oc != null) {
-            // 核心提速优化：如果是复用帧（reuse != null），直接复用上一帧的遮挡掩码，省去 610ms 的分割模型开销
-            if (reuse != null && lastOccMask != null) {
-                occ = lastOccMask
-            } else if (parallelOcc && reuse == null) {
+            if (parallelOcc && reuse == null) {
                 occFuture = occPool.submit(occTask)
             } else {
                 val result = occTask.call()
                 occ = result.first
-                lastOccMask = occ
                 occNs += result.second
                 occSeqNs = result.second
             }
@@ -124,7 +101,8 @@ class FaceSwapper(
         } else {
             swapped = FloatArray(size * size * 3)
             val targetTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(chw), longArrayOf(1, 3, size.toLong(), size.toLong()))
-            val sourceTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(sourceVector(sourceEmbedding)), longArrayOf(1, 512))
+            // SimSwap 直接传入 512 维 ArcFace 向量，无需 emap 矩阵转换
+            val sourceTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(sourceEmbedding), longArrayOf(1, 512))
             val result = session.run(mapOf(sourceName to sourceTensor, targetName to targetTensor))
             try {
                 val tensor = result[0] as OnnxTensor
@@ -137,8 +115,12 @@ class FaceSwapper(
                         for (c in 0..2) swapped[i * 3 + c] = values[c * plane + i].coerceIn(0f, 1f) * 255f
                     }
                 } else {
+                    // SimSwap 输出区间通常为 [-1, 1]，映射回 [0, 255]
                     for (i in 0 until plane) {
-                        for (c in 0..2) swapped[i * 3 + c] = (values[c * plane + i].coerceIn(-1f, 1f) + 1f) * 127.5f
+                        for (c in 0..2) {
+                            val v = values[c * plane + i].coerceIn(-1f, 1f)
+                            swapped[i * 3 + c] = ((v + 1f) * 127.5f).coerceIn(0f, 255f)
+                        }
                     }
                 }
             } finally {
@@ -152,7 +134,6 @@ class FaceSwapper(
             try {
                 val result = occFuture.get()
                 occ = result.first
-                lastOccMask = occ
                 occNs += result.second
             } catch (_: Exception) {
                 occ = null
@@ -160,9 +141,9 @@ class FaceSwapper(
         }
 
         if (reuse == null && prevCrop != null && prevCrop.size == swapped.size) {
-            val currentWeight = if (occlusionEnabled && occ != null) max(blend, 0.75f) else blend
-            val previousWeight = 1f - currentWeight
-            for (i in swapped.indices) swapped[i] = swapped[i] * currentWeight + prevCrop[i] * previousWeight
+            for (i in swapped.indices) {
+                swapped[i] = swapped[i] * blend + prevCrop[i] * (1f - blend)
+            }
         }
 
         val t2 = System.nanoTime()
@@ -239,8 +220,7 @@ class FaceSwapper(
                     val top = o00 + (o10 - o00) * ofx
                     val bottom = o01 + (o11 - o01) * ofx
                     val maskWeight = (top + (bottom - top) * ofy).coerceIn(0f, 1f)
-                    // 提高遮挡剔除阈值（0.12f），防止吃东西或张嘴边缘出现半透明穿模
-                    weight = if (maskWeight <= 0.12f) 0f else min(weight, maskWeight)
+                    weight *= maskWeight
                 }
                 if (weight > 0f && n > 0) {
                     val tdx = x - tc[0]
@@ -281,12 +261,11 @@ class FaceSwapper(
         val last = (size - 1).toFloat()
         val k = size / 256f
         val d = min(min(u, last - u), min(v, last - v)) / k
-        val t = ((d - 6f) / 26f).coerceIn(0f, 1f)
+        val t = ((d - 4f) / 20f).coerceIn(0f, 1f)
         return t * t * (3f - 2f * t)
     }
 
     fun close() {
-        occPool.shutdownNow()
         session.close()
     }
 }
