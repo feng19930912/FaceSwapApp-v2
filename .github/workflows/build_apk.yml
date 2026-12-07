@@ -21,8 +21,13 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
+      - name: Generate Gradle Wrapper
+        run: |
+          # 自动补全项目中缺失的 gradlew 和 wrapper 文件
+          gradle wrapper --gradle-version 8.5
+
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Build Debug APK with Full Debug Logs
-        run: ./gradlew assembleDebug --stacktrace --info --no-daemon
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug --no-daemon
