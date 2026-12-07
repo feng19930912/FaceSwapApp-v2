@@ -57,7 +57,7 @@ class FaceSwapEngine(
             }
         }
         if (embeddings.isEmpty()) {
-            throw IllegalStateException("没有在人权照片中检测到人脸")
+            throw IllegalStateException("没有在人脸照片中检测到人脸")
         }
         return SourceIdentity(embeddings, bitmaps.size)
     }
