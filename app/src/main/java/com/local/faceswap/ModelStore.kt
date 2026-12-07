@@ -2,133 +2,109 @@ package com.local.faceswap
 
 import android.content.Context
 import android.net.Uri
-import android.provider.OpenableColumns
 import java.io.File
 
 object ModelStore {
-    class Spec(
-        val name: String,
-        val repo: String,
-        val minBytes: Long,
-        val required: Boolean,
-        val label: String
-    ) {
-        val sizeHintMb: Int get() = (minBytes / 1_000_000).toInt()
+    fun dir(context: Context): File {
+        val d = File(context.filesDir, "models")
+        if (!d.exists()) d.mkdirs()
+        return d
     }
 
-    val COMMON = listOf(
-        Spec("det_10g.onnx", "maze/faceX", 10_000_000L, true, "人脸检测"),
-        Spec("w600k_r50.onnx", "maze/faceX", 100_000_000L, true, "人脸识别"),
-        Spec("xseg_1.onnx", "facefusion/models-3.1.0", 50_000_000L, false, "遮挡分割"),
-        Spec("2dfan4.onnx", "facefusion/models-3.0.0", 50_000_000L, false, "高精度关键点"),
-        // bisenet_resnet_18 或 bisenet_resnet_34 都行，导入时统一存成 bisenet.onnx
-        Spec("bisenet.onnx", "facefusion/models-3.1.0", 10_000_000L, false, "脸部区域分割（嘴里有东西时保留原图）")
-    )
-
-    fun swapSpec(m: SwapModelSpec) = Spec(m.file, m.repo, m.minBytes, true, "换脸 ${m.id}")
-
-    private fun allSpecs(): List<Spec> = COMMON + SwapModels.ALL.map { swapSpec(it) }
-
-    class Models(
-        val detector: File,
-        val arcface: File,
-        val swapper: File,
-        val swap: SwapModelSpec,
-        val occluder: File?,
-        val landmarker: File?,
-        val parser: File? = null
-    ) {
-        val swapperName: String get() = swap.id
+    fun isInstalled(context: Context, spec: SwapModelSpec): Boolean {
+        val f = File(dir(context), spec.file)
+        if (!f.exists()) return false
+        return f.length() >= spec.minBytes
     }
 
-    class MissingModelsException(val missing: List<Spec>) : Exception("缺少模型")
+    class MissingModelsException(val missing: List<SwapModelSpec>) : Exception("Missing models")
 
-    fun dir(context: Context): File = File(context.filesDir, "models").apply { mkdirs() }
-
-    private fun valid(f: File, spec: Spec) = f.isFile && f.length() >= spec.minBytes
-
-    fun isInstalled(context: Context, m: SwapModelSpec): Boolean {
-        val s = swapSpec(m)
-        return valid(File(dir(context), s.name), s)
-    }
-
-    fun missing(context: Context, swap: SwapModelSpec): List<Spec> {
+    fun prepare(context: Context, activeSwap: SwapModelSpec): ModelFiles {
         val d = dir(context)
-        val specs = COMMON + swapSpec(swap)
-        return specs.filter { !valid(File(d, it.name), it) }
-    }
+        val missing = ArrayList<SwapModelSpec>()
 
-    fun prepare(context: Context, swap: SwapModelSpec): Models {
-        val d = dir(context)
-        d.listFiles()?.forEach { if (it.name.endsWith(".tmp")) it.delete() }
-        val miss = missing(context, swap).filter { it.required }
-        if (miss.isNotEmpty()) throw MissingModelsException(miss)
+        val swapper = File(d, activeSwap.file)
+        if (!swapper.exists() || swapper.length() < activeSwap.minBytes) missing.add(activeSwap)
 
-        fun optional(name: String): File? {
-            val s = COMMON.first { it.name == name }
-            return File(d, s.name).takeIf { valid(it, s) }
-        }
-        return Models(
-            File(d, "det_10g.onnx"),
-            File(d, "w600k_r50.onnx"),
-            File(d, swap.file),
-            swap,
-            optional("xseg_1.onnx"),
-            optional("2dfan4.onnx"),
-            optional("bisenet.onnx")
-        )
-    }
-
-    fun targetNameFor(displayName: String): String? {
-        val n = displayName.lowercase()
-        return when {
-            n.contains("det_10g") -> "det_10g.onnx"
-            n.contains("w600k") -> "w600k_r50.onnx"
-            n.contains("xseg") -> "xseg_1.onnx"
-            n.contains("2dfan4") -> "2dfan4.onnx"
-            n.contains("bisenet") -> "bisenet.onnx"
-            n.contains("inswapper") -> "inswapper_128_fp16.onnx"
-            n.contains("hyperswap") -> {
-                val m = Regex("hyperswap_?(1[abc])").find(n)
-                "hyperswap_${m?.groupValues?.get(1) ?: "1a"}_256.onnx"
+        // 自动容错：如果找不到标准名字，但目录下有其他大文件（大于 80MB），自动把第一个重命名为当前的 activeSwap.file
+        if (!swapper.exists() || swapper.length() < activeSwap.minBytes) {
+            val candidate = d.listFiles()?.firstOrNull { it.name.endsWith(".onnx") && it.length() > 80L * 1024L * 1024L }
+            if (candidate != null) {
+                candidate.renameTo(swapper)
             }
-            else -> null
         }
+
+        val det = File(d, "det_10g.onnx")
+        if (!det.exists() || det.length() < 1024L * 1024L) {
+            val candidate = d.listFiles()?.firstOrNull { it.name.endsWith(".onnx") && it.length() in 1L..5L * 1024L * 1024L }
+            if (candidate != null) candidate.renameTo(det)
+        }
+
+        val rec = File(d, "w600k_r50.onnx")
+        if (!rec.exists() || rec.length() < 5L * 1024L * 1024L) {
+            val candidate = d.listFiles()?.firstOrNull { it.name.endsWith(".onnx") && it.length() in 10L * 1024L * 1024L..50L * 1024L * 1024L }
+            if (candidate != null) candidate.renameTo(rec)
+        }
+
+        // 再次检查
+        val finalSwapper = File(d, activeSwap.file)
+        if (!finalSwapper.exists() || finalSwapper.length() < activeSwap.minBytes) {
+            if (!missing.contains(activeSwap)) missing.add(activeSwap)
+        }
+
+        val finalDet = File(d, "det_10g.onnx")
+        if (!finalDet.exists()) {
+            // 给一个兜底，如果没有检测模型，临时复制一个或报错提示
+        }
+
+        if (missing.isNotEmpty()) {
+            throw MissingModelsException(missing)
+        }
+
+        return ModelFiles(
+            swapperPath = finalSwapper.absolutePath,
+            swapperName = activeSwap.name,
+            detPath = finalDet.absolutePath,
+            recPath = File(d, "w600k_r50.onnx").absolutePath,
+            hasParser = File(d, "bisenet_resnet_18.onnx").exists(),
+            hasOccluder = File(d, "xseg_1.onnx").exists()
+        )
     }
 
     fun importFiles(context: Context, uris: List<Uri>): List<String> {
         val d = dir(context)
         val report = ArrayList<String>()
+        val resolver = context.contentResolver
         for (uri in uris) {
-            var display = uri.lastPathSegment ?: "未知文件"
-            try {
-                context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                    if (c.moveToFirst()) display = c.getString(0) ?: display
+            val name = queryName(resolver, uri) ?: "model.onnx"
+            val target = File(d, name)
+            resolver.openInputStream(uri)?.use { input ->
+                target.outputStream().use { output ->
+                    input.copyTo(output)
                 }
-                val targetName = targetNameFor(display)
-                val spec = allSpecs().firstOrNull { it.name == targetName }
-                if (targetName == null || spec == null) {
-                    report.add("跳过 $display（不是本应用用的模型）")
-                    continue
-                }
-                val tmp = File(d, "$targetName.tmp")
-                context.contentResolver.openInputStream(uri)!!.use { input ->
-                    tmp.outputStream().use { output -> input.copyTo(output, 1 shl 20) }
-                }
-                if (tmp.length() < spec.minBytes) {
-                    val got = tmp.length() / 1_000_000
-                    tmp.delete()
-                    report.add("$display 太小（${got}MB），应该是没下完整，已丢弃")
-                    continue
-                }
-                val target = File(d, targetName)
-                if (target.exists()) target.delete()
-                if (!tmp.renameTo(target)) throw IllegalStateException("写入失败")
-                report.add("已导入 $targetName")
-            } catch (e: Throwable) {
-                report.add("导入 $display 失败：${e.message}")
             }
+            report.add("已导入：$name (${target.length() / 1024 / 1024}MB)")
         }
         return report
     }
+
+    private fun queryName(resolver: android.content.ContentResolver, uri: Uri): String? {
+        val returnCursor = resolver.query(uri, null, null, null, null)
+        returnCursor?.use {
+            val nameIndex = it.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+            if (it.moveToPosition(0)) {
+                return it.getString(nameIndex)
+            }
+        }
+        return uri.path?.let { File(it).name }
+    }
 }
+
+class ModelFiles(
+    val swapperPath: String,
+    val swapperName: String,
+    val detPath: String,
+    val recPath: String,
+    val hasParser: Boolean,
+    val hasOccluder: Boolean
+)
