@@ -24,9 +24,6 @@ object ModelStore {
         val missing = ArrayList<SwapModelSpec>()
 
         val swapper = File(d, activeSwap.file)
-        if (!swapper.exists() || swapper.length() < activeSwap.minBytes) missing.add(activeSwap)
-
-        // 自动容错：如果找不到标准名字，但目录下有其他大文件（大于 80MB），自动把第一个重命名为当前的 activeSwap.file
         if (!swapper.exists() || swapper.length() < activeSwap.minBytes) {
             val candidate = d.listFiles()?.firstOrNull { it.name.endsWith(".onnx") && it.length() > 80L * 1024L * 1024L }
             if (candidate != null) {
@@ -46,16 +43,13 @@ object ModelStore {
             if (candidate != null) candidate.renameTo(rec)
         }
 
-        // 再次检查
         val finalSwapper = File(d, activeSwap.file)
         if (!finalSwapper.exists() || finalSwapper.length() < activeSwap.minBytes) {
-            if (!missing.contains(activeSwap)) missing.add(activeSwap)
+            missing.add(activeSwap)
         }
 
         val finalDet = File(d, "det_10g.onnx")
-        if (!finalDet.exists()) {
-            // 给一个兜底，如果没有检测模型，临时复制一个或报错提示
-        }
+        val finalRec = File(d, "w600k_r50.onnx")
 
         if (missing.isNotEmpty()) {
             throw MissingModelsException(missing)
@@ -65,7 +59,7 @@ object ModelStore {
             swapperPath = finalSwapper.absolutePath,
             swapperName = activeSwap.name,
             detPath = finalDet.absolutePath,
-            recPath = File(d, "w600k_r50.onnx").absolutePath,
+            recPath = finalRec.absolutePath,
             hasParser = File(d, "bisenet_resnet_18.onnx").exists(),
             hasOccluder = File(d, "xseg_1.onnx").exists()
         )

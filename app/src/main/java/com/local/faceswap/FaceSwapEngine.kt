@@ -8,11 +8,11 @@ class FaceSwapEngine(
     useNnapi: Boolean = false
 ) {
     private val env = OrtEnvironment.getEnvironment()
-    private val detector = FaceDetector(env, models.detPath, useNnapi)
-    private val recognizer = FaceRecognizer(env, models.recPath, useNnapi)
+    private val detector = FaceDetector(env, models.detPath)
+    private val recognizer = FaceRecognizer(env, models.recPath)
     private val swapper = FaceSwapper(env, models.swapperPath, useNnapi, SwapModels.DEFAULT)
-    private val occluder = if (models.hasOccluder) FaceOccluder(env, "", useNnapi) else null
-    private val regionParser = if (models.hasParser) FaceParser(env, "", useNnapi) else null
+    private val occluder = if (models.hasOccluder) FaceOccluder(env, "") else null
+    private val regionParser = if (models.hasParser) FaceParser(env, "") else null
 
     val hasParser: Boolean get() = models.hasParser
     val hasOccluder: Boolean get() = models.hasOccluder
@@ -50,23 +50,20 @@ class FaceSwapEngine(
     fun buildSource(bitmaps: List<Bitmap>): SourceIdentity {
         val embeddings = ArrayList<FloatArray>()
         for (bmp in bitmaps) {
-            val frame = ImageIO.toFrame(bmp)
-            val faces = detector.detect(frame)
+            val faces = detector.detect(bmp)
             if (faces.isNotEmpty()) {
-                val emb = recognizer.embedding(frame, faces[0])
+                val emb = recognizer.embedding(bmp, faces[0])
                 embeddings.add(emb)
             }
         }
         if (embeddings.isEmpty()) {
-            throw IllegalStateException("没有在人脸照片中检测到人脸")
+            throw IllegalStateException("没有在人权照片中检测到人脸")
         }
         return SourceIdentity(embeddings, bitmaps.size)
     }
 
     fun swap(image: Bitmap, identity: SourceIdentity, forceAllFaces: Boolean): SwapResult {
-        val frame = ImageIO.toFrame(image)
-        val faces = detector.detect(frame)
-        val out = image.copy(Bitmap.Config.ARGB_8888, true)
+        val faces = detector.detect(image)
         val outPixels = IntArray(image.width * image.height)
         val w = image.width
         val h = image.height
@@ -76,6 +73,7 @@ class FaceSwapEngine(
         if (faces.isNotEmpty()) {
             val face = faces[0]
             val emb = identity.embeddings[0]
+            val frame = Frame(image)
             swapper.swapFace(frame, outPixels, face, emb)
             count++
         }

@@ -17,7 +17,6 @@ class FaceSwapper(
 ) {
     private val session = env.createSession(modelPath, Ort.options(useNnapi))
 
-    // 对齐关键点权重：适应 224 分辨率
     private val ALIGN_WEIGHTS = floatArrayOf(1f, 1f, 1f, 0.4f, 0.4f)
 
     var warpNs = 0L
@@ -55,12 +54,11 @@ class FaceSwapper(
         reuse: FloatArray? = null
     ): FloatArray {
         val t0 = System.nanoTime()
-        val arcfaceTemplate = if (size == 224) Align.ARCFACE_128 else Align.ARCFACE_128
+        val arcfaceTemplate = Align.ARCFACE_128
         val aff = Align.estimate(face.kps, arcfaceTemplate, size, ALIGN_WEIGHTS)
         val inv = aff.inverse()
         val crop = Align.warp(frame, inv, size)
         
-        // SimSwap 使用 [-1, 1] 归一化通道 (CHW)，InSwapper 使用 [0, 1]
         val chw = if (spec.kind == SwapKind.INSWAPPER) Align.toCHW01(crop, size) else Align.toCHW(crop, size)
         
         val oc = occluder
@@ -101,7 +99,6 @@ class FaceSwapper(
         } else {
             swapped = FloatArray(size * size * 3)
             val targetTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(chw), longArrayOf(1, 3, size.toLong(), size.toLong()))
-            // SimSwap 直接传入 512 维 ArcFace 向量，无需 emap 矩阵转换
             val sourceTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(sourceEmbedding), longArrayOf(1, 512))
             val result = session.run(mapOf(sourceName to sourceTensor, targetName to targetTensor))
             try {
@@ -115,7 +112,6 @@ class FaceSwapper(
                         for (c in 0..2) swapped[i * 3 + c] = values[c * plane + i].coerceIn(0f, 1f) * 255f
                     }
                 } else {
-                    // SimSwap 输出区间通常为 [-1, 1]，映射回 [0, 255]
                     for (i in 0 until plane) {
                         for (c in 0..2) {
                             val v = values[c * plane + i].coerceIn(-1f, 1f)
