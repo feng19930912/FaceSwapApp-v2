@@ -12,7 +12,9 @@ data class SwapModelSpec(
     val file: String,
     val size: Int,
     val kind: SwapKind,
-    val sizeHintMb: Int
+    val sizeHintMb: Int,
+    val repo: String = "",
+    val minBytes: Long = sizeHintMb.toLong() * 1024L * 1024L
 )
 
 object SwapModels {
@@ -23,7 +25,9 @@ object SwapModels {
         file = "inswapper_128.onnx",
         size = 128,
         kind = SwapKind.INSWAPPER,
-        sizeHintMb = 520
+        sizeHintMb = 500,
+        repo = "ezioruan/inswapper_128.onnx",
+        minBytes = 500L * 1024L * 1024L
     )
 
     val SIMSWAP_224 = SwapModelSpec(
@@ -33,7 +37,9 @@ object SwapModels {
         file = "simswap_224.onnx",
         size = 224,
         kind = SwapKind.SIMSWAP,
-        sizeHintMb = 100
+        sizeHintMb = 90,
+        repo = "netrunner-exe/SimSwap-models",
+        minBytes = 80L * 1024L * 1024L
     )
 
     val DEFAULT = SIMSWAP_224
