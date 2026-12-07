@@ -30,6 +30,14 @@ object Align {
         0.37097589f, 0.82469196f,
         0.63151696f, 0.82325089f
     )
+    // SimSwap 用的左右对称模板（FaceFusion 的 arcface_112_v1）
+    val ARCFACE_112_V1 = floatArrayOf(
+        0.35473214f, 0.45658929f,
+        0.64526786f, 0.45658929f,
+        0.50000000f, 0.61154464f,
+        0.37913393f, 0.77687500f,
+        0.62086607f, 0.77687500f
+    )
     val ARCFACE_128 = floatArrayOf(
         0.36167656f, 0.40387734f,
         0.63696719f, 0.40235469f,
@@ -156,6 +164,18 @@ object Align {
         for (i in 0 until plane) {
             for (c in 0..2) {
                 out[c * plane + i] = hwc[i * 3 + c] / 255f
+            }
+        }
+        return out
+    }
+
+    /** HWC(0..255) -> CHW，按 (像素/255 - mean) / std 归一化（SimSwap 用 ImageNet 均值和标准差）。 */
+    fun toCHWMeanStd(hwc: FloatArray, size: Int, mean: FloatArray, std: FloatArray): FloatArray {
+        val plane = size * size
+        val out = FloatArray(3 * plane)
+        for (i in 0 until plane) {
+            for (c in 0..2) {
+                out[c * plane + i] = (hwc[i * 3 + c] / 255f - mean[c]) / std[c]
             }
         }
         return out

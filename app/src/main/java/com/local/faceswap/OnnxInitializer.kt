@@ -55,6 +55,116 @@ object OnnxInitializer {
         }
     }
 
+    /**
+     * 在所有 initializer 里找形状正好是 [rows, cols] 的那一个（InSwapper 的 emap 是 512x512）。
+     * 不再假设它是“最后一个”：fp16 版本转换后，最后一个 initializer 不一定还是 emap。
+     * 扫描时只看每个张量的形状，不会把几百 MB 的权重读进内存。找不到返回 null。
+     */
+    fun findMatrix(file: File, rows: Long, cols: Long): Tensor? {
+        RandomAccessFile(file, "r").use { raf ->
+            val r = R(raf)
+            val fileLen = raf.length()
+
+            var gStart = -1L
+            var gEnd = -1L
+            r.seek(0)
+            while (r.pos < fileLen) {
+                val tag = r.varint()
+                val field = (tag ushr 3).toInt()
+                val wt = (tag and 7).toInt()
+                if (field == 7 && wt == 2) {
+                    val len = r.varint()
+                    gStart = r.pos
+                    gEnd = r.pos + len
+                    r.seek(gEnd)
+                } else {
+                    r.skip(wt)
+                }
+            }
+            if (gStart < 0) return null
+
+            r.seek(gStart)
+            while (r.pos < gEnd) {
+                val tag = r.varint()
+                val field = (tag ushr 3).toInt()
+                val wt = (tag and 7).toInt()
+                if (field == 5 && wt == 2) {
+                    val len = r.varint()
+                    val tStart = r.pos
+                    val tEnd = r.pos + len
+                    val found = readIfMatrix(raf, r, tStart, tEnd, rows, cols)
+                    if (found != null) return found
+                    r.seek(tEnd)
+                } else {
+                    r.skip(wt)
+                }
+            }
+            return null
+        }
+    }
+
+    private fun readIfMatrix(raf: RandomAccessFile, r: R, tStart: Long, tEnd: Long, rows: Long, cols: Long): Tensor? {
+        val dims = ArrayList<Long>()
+        var dataType = 0
+        var rawPos = -1L
+        var rawLen = 0L
+        var floatPos = -1L
+        var floatLen = 0L
+        r.seek(tStart)
+        while (r.pos < tEnd) {
+            val tag = r.varint()
+            val field = (tag ushr 3).toInt()
+            val wt = (tag and 7).toInt()
+            when {
+                field == 1 && wt == 0 -> dims.add(r.varint())
+                field == 1 && wt == 2 -> {
+                    val len = r.varint()
+                    val end = r.pos + len
+                    while (r.pos < end) dims.add(r.varint())
+                }
+                field == 2 && wt == 0 -> dataType = r.varint().toInt()
+                field == 9 && wt == 2 -> {
+                    rawLen = r.varint()
+                    rawPos = r.pos
+                    r.seek(rawPos + rawLen)
+                }
+                field == 4 && wt == 2 -> {
+                    floatLen = r.varint()
+                    floatPos = r.pos
+                    r.seek(floatPos + floatLen)
+                }
+                else -> r.skip(wt)
+            }
+        }
+        if (dims.size != 2 || dims[0] != rows || dims[1] != cols) return null
+
+        val count = (rows * cols).toInt()
+        if (rawPos >= 0) {
+            val b = ByteArray(rawLen.toInt())
+            r.seek(rawPos)
+            raf.readFully(b)
+            r.pos += b.size
+            val bb = ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN)
+            val data = when (dataType) {
+                1 -> FloatArray(count) { bb.getFloat(it * 4) }
+                10 -> FloatArray(count) { android.util.Half.toFloat(bb.getShort(it * 2)) }
+                16 -> FloatArray(count) { java.lang.Float.intBitsToFloat((bb.getShort(it * 2).toInt() and 0xFFFF) shl 16) }
+                11 -> FloatArray(count) { bb.getDouble(it * 8).toFloat() }
+                else -> throw IllegalStateException("emap 的数据类型不支持（$dataType）")
+            }
+            return Tensor(dims, data)
+        }
+        if (floatPos >= 0) {
+            val b = ByteArray(floatLen.toInt())
+            r.seek(floatPos)
+            raf.readFully(b)
+            r.pos += b.size
+            val bb = ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN)
+            return Tensor(dims, FloatArray(count) { bb.getFloat(it * 4) })
+        }
+        return null
+    }
+
     fun readLast(file: File): Tensor {
         RandomAccessFile(file, "r").use { raf ->
             val r = R(raf)

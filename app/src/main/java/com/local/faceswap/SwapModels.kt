@@ -1,48 +1,40 @@
 package com.local.faceswap
 
-enum class SwapKind {
-    INSWAPPER,
-    SIMSWAP
-}
+enum class SwapKind { HYPERSWAP, INSWAPPER, SIMSWAP }
 
-data class SwapModelSpec(
+class SwapModelSpec(
     val id: String,
-    val name: String,
-    val label: String,
     val file: String,
+    val repo: String,
+    val minBytes: Long,
     val size: Int,
     val kind: SwapKind,
-    val sizeHintMb: Int,
-    val repo: String = "",
-    val minBytes: Long = sizeHintMb.toLong() * 1024L * 1024L
+    val label: String,
+    /** 对齐用的人脸模板（5 点，归一化坐标）。 */
+    val template: FloatArray = Align.ARCFACE_128,
+    /** 输入归一化：(像素/255 - mean) / std。SimSwap 用 ImageNet 的均值和标准差。 */
+    val mean: FloatArray = floatArrayOf(0f, 0f, 0f),
+    val std: FloatArray = floatArrayOf(1f, 1f, 1f)
 )
 
 object SwapModels {
-    val INSWAPPER_128 = SwapModelSpec(
-        id = "inswapper_128",
-        name = "InSwapper 128",
-        label = "InSwapper 128 (经典全精度)",
-        file = "inswapper_128.onnx",
-        size = 128,
-        kind = SwapKind.INSWAPPER,
-        sizeHintMb = 500,
-        repo = "ezioruan/inswapper_128.onnx",
-        minBytes = 500L * 1024L * 1024L
+    val ALL = listOf(
+        SwapModelSpec("hyperswap_1a_256", "hyperswap_1a_256.onnx", "facefusion/models-3.3.0", 300_000_000L, 256,
+            SwapKind.HYPERSWAP, "HyperSwap 1a（256，约403MB，画质好、较慢，默认）"),
+        SwapModelSpec("hyperswap_1b_256", "hyperswap_1b_256.onnx", "facefusion/models-3.3.0", 300_000_000L, 256,
+            SwapKind.HYPERSWAP, "HyperSwap 1b（256，约403MB，同系列另一版本）"),
+        SwapModelSpec("hyperswap_1c_256", "hyperswap_1c_256.onnx", "facefusion/models-3.3.0", 300_000_000L, 256,
+            SwapKind.HYPERSWAP, "HyperSwap 1c（256，约403MB，同系列另一版本）"),
+        SwapModelSpec("inswapper_128_fp16", "inswapper_128_fp16.onnx", "facefusion/models-3.0.0", 270_000_000L, 128,
+            SwapKind.INSWAPPER, "InSwapper 128 fp16（128，约278MB，更快、画面偏软，试验）"),
+        SwapModelSpec("simswap_256", "simswap_256.onnx", "facefusion/models-3.0.0", 200_000_000L, 256,
+            SwapKind.SIMSWAP, "SimSwap 256（约220MB，需要 SimSwap 身份转换模型，试验）",
+            template = Align.ARCFACE_112_V1,
+            mean = floatArrayOf(0.485f, 0.456f, 0.406f),
+            std = floatArrayOf(0.229f, 0.224f, 0.225f))
     )
 
-    val SIMSWAP_224 = SwapModelSpec(
-        id = "simswap_224",
-        name = "SimSwap 224",
-        label = "SimSwap 224 (轻量高效端侧版)",
-        file = "simswap_224.onnx",
-        size = 224,
-        kind = SwapKind.SIMSWAP,
-        sizeHintMb = 90,
-        repo = "netrunner-exe/SimSwap-models",
-        minBytes = 80L * 1024L * 1024L
-    )
+    val DEFAULT = ALL[0]
 
-    val DEFAULT = SIMSWAP_224
-
-    val ALL = listOf(SIMSWAP_224, INSWAPPER_128)
+    fun byId(id: String?): SwapModelSpec = ALL.firstOrNull { it.id == id } ?: DEFAULT
 }

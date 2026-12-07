@@ -11,8 +11,8 @@ class ArcFace(private val env: OrtEnvironment, modelPath: String) {
     private val inputName = session.inputNames.first()
     private val size = 112
 
-    /** 返回 L2 归一化后的 512 维向量。 */
-    fun embed(frame: Frame, face: DetectedFace): FloatArray {
+    /** 返回 512 维向量；normalize=true（默认）时做 L2 归一化，false 时返回模型原始输出（SimSwap 身份转换要用）。 */
+    fun embed(frame: Frame, face: DetectedFace, normalize: Boolean = true): FloatArray {
         val aff = Align.estimate(face.kps, Align.ARCFACE_112_V2, size)
         val crop = Align.warp(frame, aff.inverse(), size)
         val chw = Align.toCHW(crop, size)
@@ -24,6 +24,7 @@ class ArcFace(private val env: OrtEnvironment, modelPath: String) {
             val fb = t.floatBuffer
             val emb = FloatArray(fb.remaining())
             fb.get(emb)
+            if (!normalize) return emb
             var norm = 0f
             for (v in emb) norm += v * v
             norm = sqrt(norm)
