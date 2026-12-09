@@ -26,24 +26,40 @@ class FaceParser(private val env: OrtEnvironment, modelPath: String) {
     }
 
     private val mean = floatArrayOf(0.485f, 0.456f, 0.406f)
-    private val std = floatArrayOf(0.229f, 0.224f, 0.225f)
+    private val inv255 = 1f / 255f
+    private val invStd = floatArrayOf(1f / 0.229f, 1f / 0.224f, 1f / 0.225f)
+    private var outBuf: FloatArray? = null
+
+    // 256 -> 512 放大用的取样表：每个目标坐标对应的左/右源坐标和权重
+    private val idx0 = IntArray(size)
+    private val idx1 = IntArray(size)
+    private val wgt = FloatArray(size)
+
+    init {
+        val last = (outSize - 1).toFloat()
+        for (i in 0 until size) {
+            val f = ((i + 0.5f) * 0.5f - 0.5f).coerceIn(0f, last)
+            val a = f.toInt()
+            idx0[i] = a
+            idx1[i] = if (a + 1 < outSize) a + 1 else a
+            wgt[i] = f - a
+        }
+    }
 
     /** crop：HWC 排列的 RGB 浮点（0..255），256x256。返回 256*256 的遮罩（1 = 可以换脸），出错返回 null。 */
     fun mask(crop: FloatArray): FloatArray? {
         try {
             val plane = size * size
             val data = FloatArray(3 * plane)
-            val last = (outSize - 1).toFloat()
+            // 256 -> 512 双线性放大；每个位置的取样点和权重只算一次（表），不用每帧重算
             for (y in 0 until size) {
-                val fy = ((y + 0.5f) * 0.5f - 0.5f).coerceIn(0f, last)
-                val y0 = fy.toInt()
-                val y1 = if (y0 + 1 < outSize) y0 + 1 else y0
-                val wy = fy - y0
+                val y0 = idx0[y]
+                val y1 = idx1[y]
+                val wy = wgt[y]
                 for (x in 0 until size) {
-                    val fx = ((x + 0.5f) * 0.5f - 0.5f).coerceIn(0f, last)
-                    val x0 = fx.toInt()
-                    val x1 = if (x0 + 1 < outSize) x0 + 1 else x0
-                    val wx = fx - x0
+                    val x0 = idx0[x]
+                    val x1 = idx1[x]
+                    val wx = wgt[x]
                     val i00 = (y0 * outSize + x0) * 3
                     val i10 = (y0 * outSize + x1) * 3
                     val i01 = (y1 * outSize + x0) * 3
@@ -53,7 +69,7 @@ class FaceParser(private val env: OrtEnvironment, modelPath: String) {
                         val top = crop[i00 + c] + (crop[i10 + c] - crop[i00 + c]) * wx
                         val bottom = crop[i01 + c] + (crop[i11 + c] - crop[i01 + c]) * wx
                         val v = top + (bottom - top) * wy
-                        data[c * plane + o] = (v / 255f - mean[c]) / std[c]
+                        data[c * plane + o] = (v * inv255 - mean[c]) * invStd[c]
                     }
                 }
             }
@@ -70,28 +86,30 @@ class FaceParser(private val env: OrtEnvironment, modelPath: String) {
                 val w = shape[3].toInt()
                 if (h != size || w != size || classes < 14) return null
                 val fb = t.floatBuffer
-                val best = FloatArray(plane) { -1e30f }
-                val cls = IntArray(plane)
-                for (c in 0 until classes) {
-                    val base = c * plane
-                    for (i in 0 until plane) {
-                        val v = fb.get(base + i)
-                        if (v > best[i]) {
-                            best[i] = v
-                            cls[i] = c
-                        }
-                    }
+                val total = classes * plane
+                if (fb.remaining() < total) return null
+                // 一次性整块拷出来（比逐个 get 快得多），缓冲区复用，不每帧分配 20MB
+                var buf = outBuf
+                if (buf == null || buf.size != total) {
+                    buf = FloatArray(total)
+                    outBuf = buf
                 }
-                // 512 -> 256：2x2 平均，保留一点软边
+                fb.get(buf, 0, total)
+                // 只在 256x256 网格上取样判断类别（512 输出隔一个点取一个），后面还要模糊，不影响效果
                 for (y in 0 until outSize) {
+                    val row = (2 * y) * size
                     for (x in 0 until outSize) {
-                        val i = (2 * y) * size + 2 * x
-                        var n = 0
-                        if (cls[i] < keep.size && keep[cls[i]]) n++
-                        if (cls[i + 1] < keep.size && keep[cls[i + 1]]) n++
-                        if (cls[i + size] < keep.size && keep[cls[i + size]]) n++
-                        if (cls[i + size + 1] < keep.size && keep[cls[i + size + 1]]) n++
-                        binary[y * outSize + x] = n / 4f
+                        val i = row + 2 * x
+                        var bestV = buf[i]
+                        var bestC = 0
+                        for (c in 1 until classes) {
+                            val v = buf[c * plane + i]
+                            if (v > bestV) {
+                                bestV = v
+                                bestC = c
+                            }
+                        }
+                        binary[y * outSize + x] = if (bestC < keep.size && keep[bestC]) 1f else 0f
                     }
                 }
             } finally {

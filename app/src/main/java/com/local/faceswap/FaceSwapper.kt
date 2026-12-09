@@ -33,6 +33,10 @@ class FaceSwapper(
     private val occPool = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread(r, "occ-seg").apply { isDaemon = true }
     }
+    // 脸部区域分割（BiSeNet）单独一个线程，和 XSeg 同时算
+    private val parserPool = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "region-parser").apply { isDaemon = true }
+    }
 
     private val sourceName: String
     private val targetName: String
@@ -97,9 +101,15 @@ class FaceSwapper(
         } else crop
         val occTask = java.util.concurrent.Callable<Pair<FloatArray, Long>> {
             val start = System.nanoTime()
+            val rp = regionParser
+            val regionFuture = if (rp != null) parserPool.submit(java.util.concurrent.Callable { rp.mask(occCrop) }) else null
             val mask = oc!!.mask(occCrop)
             // 脸部区域遮罩：嘴里面（食物/牙齿/舌头）、眼镜、头发保留原图，两个遮罩取较小值
-            val region = regionParser?.mask(occCrop)
+            val region = try {
+                regionFuture?.get()
+            } catch (_: Exception) {
+                null
+            }
             if (region != null && region.size == mask.size) {
                 for (i in mask.indices) if (region[i] < mask[i]) mask[i] = region[i]
             }
@@ -299,6 +309,7 @@ class FaceSwapper(
 
     fun close() {
         occPool.shutdownNow()
+        parserPool.shutdownNow()
         session.close()
     }
 }

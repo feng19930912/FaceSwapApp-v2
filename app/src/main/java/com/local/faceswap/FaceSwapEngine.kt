@@ -41,7 +41,7 @@ class FaceSwapEngine(models: ModelStore.Models, useNnapi: Boolean = false) {
     init {
         swapper.occluder = occluder
         swapper.regionParser = parser
-        swapper.parallelOcc = useNnapi
+        swapper.parallelOcc = true // 换脸推理很快，遮挡分割与它并行算
     }
 
     val hasOccluder: Boolean get() = occluder != null
