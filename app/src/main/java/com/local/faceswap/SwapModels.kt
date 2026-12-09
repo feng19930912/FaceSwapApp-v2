@@ -27,6 +27,8 @@ object SwapModels {
             SwapKind.HYPERSWAP, "HyperSwap 1c（256，约403MB，同系列另一版本）"),
         SwapModelSpec("inswapper_128_fp16", "inswapper_128_fp16.onnx", "facefusion/models-3.0.0", 270_000_000L, 128,
             SwapKind.INSWAPPER, "InSwapper 128 fp16（128，约278MB，更快、画面偏软，试验）"),
+        SwapModelSpec("inswapper_128", "inswapper_128.onnx", "facefusion/models-3.0.0", 500_000_000L, 128,
+            SwapKind.INSWAPPER, "InSwapper 128 fp32（128，约555MB，fp32；fp16 版在手机 CPU 上很慢，这个可能快些，试验）"),
         SwapModelSpec("simswap_256", "simswap_256.onnx", "facefusion/models-3.0.0", 200_000_000L, 256,
             SwapKind.SIMSWAP, "SimSwap 256（约220MB，需要 SimSwap 身份转换模型，试验）",
             template = Align.ARCFACE_112_V1,

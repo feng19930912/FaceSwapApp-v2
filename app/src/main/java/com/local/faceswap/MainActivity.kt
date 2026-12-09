@@ -228,13 +228,18 @@ class MainActivity : AppCompatActivity() {
         btnBench.isEnabled = false
         val path = java.io.File(ModelStore.dir(applicationContext), spec.file).absolutePath
 
-        class Case(val label: String, val nnapi: Boolean, val threads: Int, val cpuDisabled: Boolean)
+        class Case(val label: String, val nnapi: Boolean, val threads: Int, val cpuDisabled: Boolean, val qnn: Boolean = false)
         val cases = listOf(
             Case("CPU 6线程（现在用的线程数）", false, 6, false),
-            Case("CPU 4线程", false, 4, false),
-            Case("NNAPI 加速", true, 6, false),
-            Case("NNAPI 只用加速器（禁用自带CPU）", true, 6, true)
+            // NNAPI 实测比 CPU 慢很多倍，不再测；改测高通 NPU（QNN）
+            Case("高通 NPU（QNN，首次加载要编译，可能几十秒到几分钟）", false, 6, false, true),
+            Case("高通 NPU 第二次加载（看有没有缓存）", false, 6, false, true)
         )
+        try {
+            // NPU 的 DSP 端驱动要去这个目录找
+            android.system.Os.setenv("ADSP_LIBRARY_PATH", applicationInfo.nativeLibraryDir, true)
+        } catch (_: Throwable) {
+        }
 
         lifecycleScope.launch {
             val report = StringBuilder("换脸模型 ${spec.id} 单次推理测速：\n")
@@ -244,7 +249,7 @@ class MainActivity : AppCompatActivity() {
                     tvStatus.text = "$report\n正在测：${c.label}…（加载模型可能要几十秒，请别退出）"
                     val line = withContext(Dispatchers.Default) {
                         try {
-                            val r = SwapBenchmark.run(env, path, spec, c.nnapi, 4, c.threads, c.cpuDisabled)
+                            val r = SwapBenchmark.run(env, path, spec, c.nnapi, 4, c.threads, c.cpuDisabled, c.qnn)
                             "${c.label}：加载 ${"%.1f".format(r.loadSeconds)} 秒，首次 ${r.firstMs.toInt()}ms，之后平均 ${r.avgMs.toInt()}ms"
                         } catch (e: Throwable) {
                             "${c.label}：失败（${e.javaClass.simpleName}: ${e.message}）"

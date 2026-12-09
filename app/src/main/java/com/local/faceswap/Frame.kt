@@ -34,10 +34,22 @@ object Ort {
     fun options(
         nnapi: Boolean = false,
         threads: Int = 6,
-        cpuDisabled: Boolean = false
+        cpuDisabled: Boolean = false,
+        qnn: Boolean = false
     ): OrtSession.SessionOptions = OrtSession.SessionOptions().apply {
         setIntraOpNumThreads(threads)
         setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+        if (qnn) {
+            // 高通 NPU（HTP）。fp32 模型按 fp16 精度跑；NPU 不支持的算子自动退回 CPU。
+            // 这里故意不 try/catch：失败要把原因报出来，测速界面会显示
+            addQnn(
+                mapOf(
+                    "backend_type" to "htp",
+                    "htp_performance_mode" to "burst",
+                    "enable_htp_fp16_precision" to "1"
+                )
+            )
+        }
         if (nnapi) {
             try {
                 val flags = java.util.EnumSet.of(ai.onnxruntime.providers.NNAPIFlags.USE_FP16)

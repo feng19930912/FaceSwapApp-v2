@@ -16,10 +16,11 @@ object SwapBenchmark {
         nnapi: Boolean,
         runs: Int = 4,
         threads: Int = 6,
-        cpuDisabled: Boolean = false
+        cpuDisabled: Boolean = false,
+        qnn: Boolean = false
     ): Result {
         val t0 = System.nanoTime()
-        val session = env.createSession(modelPath, Ort.options(nnapi, threads, cpuDisabled))
+        val session = env.createSession(modelPath, Ort.options(nnapi, threads, cpuDisabled, qnn))
         try {
             val loadS = (System.nanoTime() - t0) / 1e9
             val names = session.inputNames.toList()

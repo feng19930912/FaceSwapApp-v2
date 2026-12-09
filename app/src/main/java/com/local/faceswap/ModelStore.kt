@@ -102,7 +102,7 @@ object ModelStore {
             n.contains("xseg") -> "xseg_1.onnx"
             n.contains("2dfan4") -> "2dfan4.onnx"
             n.contains("bisenet") -> "bisenet.onnx"
-            n.contains("inswapper") -> "inswapper_128_fp16.onnx"
+            n.contains("inswapper") -> if (n.contains("fp16")) "inswapper_128_fp16.onnx" else "inswapper_128.onnx"
             n.contains("hyperswap") -> {
                 val m = Regex("hyperswap_?(1[abc])").find(n)
                 "hyperswap_${m?.groupValues?.get(1) ?: "1a"}_256.onnx"
