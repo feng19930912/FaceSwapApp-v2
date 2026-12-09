@@ -100,19 +100,55 @@ object Ort {
         return env.createSession(model.absolutePath, opts)
     }
 
+    // ---- 防崩溃：NPU 编译某个模型时如果整个 App 闪退（Java 捕获不了），下次启动就把它记进黑名单，固定用 CPU ----
+    private val blacklist: MutableSet<String> = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    private fun markerFile() = cacheDir?.let { java.io.File(it, "compiling.txt") }
+    private fun blacklistFile() = cacheDir?.let { java.io.File(it, "npu_blacklist.txt") }
+
+    /** 启动时调用一次（在 cacheDir 设置之后、加载任何模型之前）。 */
+    fun recoverFromCrash() {
+        try {
+            val bf = blacklistFile()
+            val mf = markerFile()
+            if (bf != null && bf.isFile) blacklist.addAll(bf.readLines().filter { it.isNotBlank() })
+            if (mf != null && mf.isFile) {
+                val key = mf.readText().trim()
+                if (key.isNotEmpty() && blacklist.add(key)) bf?.appendText(key + "\n")
+                mf.delete()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     /** 正常使用：优先 NPU，不行就退回 CPU，并记录结果。 */
     fun session(env: ai.onnxruntime.OrtEnvironment, modelPath: String, threads: Int = 6): OrtSession {
         val f = java.io.File(modelPath)
         if (npuEnabled) {
-            try {
-                val s = npuSession(env, f, threads)
-                report.add("${f.name}：NPU")
-                return s
-            } catch (e: Throwable) {
-                report.add("${f.name}：NPU 失败，改用 CPU（${e.javaClass.simpleName}: ${e.message?.take(80)}）")
+            val key = "${f.name}_${f.length()}"
+            if (key in blacklist) {
+                report.add("${f.name}：上次在 NPU 上闪退过，固定用 CPU")
+            } else {
+                try {
+                    try {
+                        markerFile()?.writeText(key)
+                    } catch (_: Throwable) {
+                    }
+                    val s = npuSession(env, f, threads)
+                    report.add("${f.name}：NPU")
+                    return s
+                } catch (e: Throwable) {
+                    report.add("${f.name}：NPU 失败，改用 CPU（${e.javaClass.simpleName}: ${e.message?.take(80)}）")
+                } finally {
+                    try {
+                        markerFile()?.delete()
+                    } catch (_: Throwable) {
+                    }
+                }
             }
+        } else {
+            report.add("${f.name}：CPU")
         }
-        if (npuEnabled.not()) report.add("${f.name}：CPU")
         return env.createSession(modelPath, options(false, threads))
     }
 }

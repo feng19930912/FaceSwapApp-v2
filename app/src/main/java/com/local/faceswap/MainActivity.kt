@@ -123,6 +123,7 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Throwable) {
         }
         Ort.cacheDir = java.io.File(filesDir, "qnn_cache").apply { mkdirs() }
+        Ort.recoverFromCrash()
 
         tvStatus = findViewById(R.id.tvStatus)
         ivSource = findViewById(R.id.ivSourcePreview)
