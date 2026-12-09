@@ -118,12 +118,48 @@ class FaceParser(private val env: OrtEnvironment, modelPath: String) {
             }
 
             // FaceFusion：sigma 5（512 下）模糊，再把 0.5~1 拉伸到 0~1。这里是 256，所以 sigma 取 2.5
-            val blurred = gaussianBlur(binary, outSize, outSize, 2.5f)
+            // 先把“可以换脸”的区域向外扩一圈（= 保留原画面的洞往里缩），盖住洞边缘残留的原嘴唇/口红
+            val grown = if (holeShrink > 0) dilate(binary, outSize, outSize, holeShrink) else binary
+            val blurred = gaussianBlur(grown, outSize, outSize, 2.5f)
             for (i in blurred.indices) blurred[i] = (blurred[i].coerceIn(0.5f, 1f) - 0.5f) * 2f
             return blurred
         } catch (e: Throwable) {
             return null
         }
+    }
+
+    /** 保留区域往里缩的像素数（256 分辨率下）。越大，嘴里东西边缘越多被换脸盖住。 */
+    var holeShrink = 4
+
+    /** 最大值滤波（可分离）：每个点取周围 (2r+1) 范围内的最大值。 */
+    private fun dilate(src: FloatArray, w: Int, h: Int, r: Int): FloatArray {
+        val tmp = FloatArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                var m = 0f
+                val a = if (x - r < 0) 0 else x - r
+                val b = if (x + r > w - 1) w - 1 else x + r
+                for (xx in a..b) {
+                    val v = src[y * w + xx]
+                    if (v > m) m = v
+                }
+                tmp[y * w + x] = m
+            }
+        }
+        val out = FloatArray(w * h)
+        for (y in 0 until h) {
+            val a = if (y - r < 0) 0 else y - r
+            val b = if (y + r > h - 1) h - 1 else y + r
+            for (x in 0 until w) {
+                var m = 0f
+                for (yy in a..b) {
+                    val v = tmp[yy * w + x]
+                    if (v > m) m = v
+                }
+                out[y * w + x] = m
+            }
+        }
+        return out
     }
 
     private fun gaussianBlur(src: FloatArray, w: Int, h: Int, sigma: Float): FloatArray {
