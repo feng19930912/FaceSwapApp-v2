@@ -124,6 +124,18 @@ class MainActivity : AppCompatActivity() {
         }
         Ort.cacheDir = java.io.File(filesDir, "qnn_cache").apply { mkdirs() }
         Ort.recoverFromCrash()
+        // 上次加载模型时闪退了？连续两次闪退就进安全模式（全部用 CPU）
+        var crashNote: String? = null
+        if (Ort.previousRunCrashed()) {
+            val prefs = getSharedPreferences("faceswap", Context.MODE_PRIVATE)
+            val n = prefs.getInt("crash_count", 0) + 1
+            prefs.edit().putInt("crash_count", n).apply()
+            if (n >= 2) Ort.npuEnabled = false
+            crashNote = "上次加载模型时闪退了（连续第 $n 次）。\n" +
+                (if (n >= 2) "本次已进入安全模式：全部模型用 CPU。\n" else "") +
+                "\n最后的记录：\n" + Ort.tailLog(12) + "\n\n请把这个画面截图发给我。"
+        }
+        Ort.resetLog()
 
         tvStatus = findViewById(R.id.tvStatus)
         ivSource = findViewById(R.id.ivSourcePreview)
@@ -155,7 +167,16 @@ class MainActivity : AppCompatActivity() {
         hideIfExists(R.id.cbNnapi)
         hideIfExists(R.id.btnDownloadModels)
         findViewById<Button>(R.id.btnBench).setOnClickListener { runBenchmark() }
-        loadEngine()
+        if (crashNote != null) {
+            androidx.appcompat.app.AlertDialog.Builder(this)
+                .setTitle("上次闪退了")
+                .setMessage(crashNote)
+                .setCancelable(false)
+                .setPositiveButton("继续加载") { _, _ -> loadEngine() }
+                .show()
+        } else {
+            loadEngine()
+        }
     }
 
     /** 换脸模型下拉框：列出已导入的换脸模型，选了就保存并重新加载。 */
@@ -205,19 +226,24 @@ class MainActivity : AppCompatActivity() {
                     modelName = models.swapperName
                     // NNAPI 已弃用（实测比 CPU 还慢）；改由 Ort.session 优先走高通 NPU，失败退回 CPU
                     Ort.report.clear()
+                    Ort.startLoading()
                     FaceSwapEngine(models, useNnapi = false)
                 }
+                Ort.finishLoading()
+                getSharedPreferences("faceswap", Context.MODE_PRIVATE).edit().putInt("crash_count", 0).apply()
                 engine = eng
                 refreshModelSpinner()
                 btnStart.isEnabled = true
                 val parserText = if (eng.hasParser) "嘴内保留：已启用" else "嘴内保留：未启用（没导入 bisenet 模型）"
                 tvStatus.text = "就绪（换脸模型：$modelName，$parserText）。先选人脸照片，再选目标照片或视频。\n模型运行位置：\n${Ort.report.joinToString("\n")}"
             } catch (e: ModelStore.MissingModelsException) {
+                Ort.finishLoading()
                 val missingList = e.missing.joinToString("\n") { spec ->
                     "· ${spec.name}（${spec.label}，约 ${spec.sizeHintMb}MB 以上）"
                 }
                 tvStatus.text = "还缺少这些模型：\n$missingList\n\n请用“导入模型文件”选择手机里已下载的 .onnx。"
             } catch (e: Throwable) {
+                Ort.finishLoading()
                 val msg = e.message ?: e.javaClass.simpleName
                 tvStatus.text = "模型加载失败：$msg"
             }

@@ -106,6 +106,51 @@ object Ort {
     private fun markerFile() = cacheDir?.let { java.io.File(it, "compiling.txt") }
     private fun blacklistFile() = cacheDir?.let { java.io.File(it, "npu_blacklist.txt") }
 
+    // ---- 启动记录：闪退是 Java 捕获不了的，所以每一步都先写到文件里，下次启动时显示给你看 ----
+    private fun logFile() = cacheDir?.let { java.io.File(it, "boot.log") }
+    private fun loadingFlag() = cacheDir?.let { java.io.File(it, "loading.flag") }
+
+    fun bootLog(msg: String) {
+        try {
+            val t = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US).format(java.util.Date())
+            logFile()?.appendText("$t $msg\n")
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 开始加载模型时调用：留下一个标记，正常加载完会擦掉。下次启动如果标记还在，说明上次加载时闪退了。 */
+    fun startLoading() {
+        try {
+            loadingFlag()?.writeText("1")
+        } catch (_: Throwable) {
+        }
+        bootLog("—— 开始加载模型 ——")
+    }
+
+    fun finishLoading() {
+        try {
+            loadingFlag()?.delete()
+        } catch (_: Throwable) {
+        }
+        bootLog("—— 加载结束 ——")
+    }
+
+    fun previousRunCrashed(): Boolean = loadingFlag()?.isFile == true
+
+    fun tailLog(n: Int): String = try {
+        logFile()?.takeIf { it.isFile }?.readLines()?.takeLast(n)?.joinToString("\n") ?: "（没有记录）"
+    } catch (_: Throwable) {
+        "（读取记录失败）"
+    }
+
+    fun resetLog() {
+        try {
+            loadingFlag()?.delete()
+            logFile()?.delete()
+        } catch (_: Throwable) {
+        }
+    }
+
     /** 启动时调用一次（在 cacheDir 设置之后、加载任何模型之前）。 */
     fun recoverFromCrash() {
         try {
@@ -126,6 +171,7 @@ object Ort {
         val f = java.io.File(modelPath)
         if (npuEnabled) {
             val key = "${f.name}_${f.length()}"
+            bootLog("加载 ${f.name}（${f.length() / 1_000_000}MB）…")
             if (key in blacklist) {
                 report.add("${f.name}：上次在 NPU 上闪退过，固定用 CPU")
             } else {
@@ -135,9 +181,11 @@ object Ort {
                     } catch (_: Throwable) {
                     }
                     val s = npuSession(env, f, threads)
+                    bootLog("${f.name} → NPU 成功")
                     report.add("${f.name}：NPU")
                     return s
                 } catch (e: Throwable) {
+                    bootLog("${f.name} → NPU 失败：${e.message?.take(60)}")
                     report.add("${f.name}：NPU 失败，改用 CPU（${e.javaClass.simpleName}: ${e.message?.take(80)}）")
                 } finally {
                     try {
@@ -149,6 +197,9 @@ object Ort {
         } else {
             report.add("${f.name}：CPU")
         }
-        return env.createSession(modelPath, options(false, threads))
+        bootLog("${f.name} → 用 CPU 加载")
+        val cpu = env.createSession(modelPath, options(false, threads))
+        bootLog("${f.name} → CPU 加载完成")
+        return cpu
     }
 }
