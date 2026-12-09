@@ -87,6 +87,13 @@ object Ort {
             }
         }
         val opts = options(false, threads, false, true)
+        // NPU 不接受动态形状：把“批大小”这类动态维度固定成 1
+        for (n in OnnxInitializer.dynamicBatchNames(model)) {
+            try {
+                opts.setSymbolicDimensionValue(n, 1L)
+            } catch (_: Throwable) {
+            }
+        }
         opts.addConfigEntry("ep.context_enable", "1")
         opts.addConfigEntry("ep.context_embed_mode", "0")
         opts.addConfigEntry("ep.context_file_path", ctx.absolutePath)

@@ -40,6 +40,13 @@ object OnnxInitializer {
             }
         }
 
+        fun str(len: Int): String {
+            val b = ByteArray(len)
+            raf.readFully(b)
+            pos += len
+            return String(b, Charsets.UTF_8)
+        }
+
         /** 跳过一个字段的内容（tag 已读）。 */
         fun skip(wireType: Int) {
             when (wireType) {
@@ -101,6 +108,90 @@ object OnnxInitializer {
             }
             return null
         }
+    }
+
+    /** 在 [start,end) 范围内找第一个 length-delimited 字段 target，返回其内容范围 [from,to)。 */
+    private fun findSub(r: R, start: Long, end: Long, target: Int): LongArray? {
+        r.seek(start)
+        while (r.pos < end) {
+            val tag = r.varint()
+            val field = (tag ushr 3).toInt()
+            val wt = (tag and 7).toInt()
+            if (field == target && wt == 2) {
+                val len = r.varint()
+                return longArrayOf(r.pos, r.pos + len)
+            }
+            r.skip(wt)
+        }
+        return null
+    }
+
+    /** 读一个输入/输出（ValueInfoProto）的第 0 维；如果它是有名字的动态维度（如 batch），返回名字，否则 null。 */
+    private fun firstDimName(r: R, s: Long, e: Long): String? {
+        val type = findSub(r, s, e, 2) ?: return null
+        val tensor = findSub(r, type[0], type[1], 1) ?: return null
+        val shape = findSub(r, tensor[0], tensor[1], 2) ?: return null
+        val dim0 = findSub(r, shape[0], shape[1], 1) ?: return null
+        r.seek(dim0[0])
+        while (r.pos < dim0[1]) {
+            val tag = r.varint()
+            val field = (tag ushr 3).toInt()
+            val wt = (tag and 7).toInt()
+            if (field == 2 && wt == 2) {
+                val len = r.varint().toInt()
+                return r.str(len)
+            }
+            r.skip(wt)
+        }
+        return null
+    }
+
+    /**
+     * 找出模型所有输入、输出里“第 0 维（批大小）是动态的”维度名字。
+     * 高通 NPU 不接受动态形状，把这些维度固定成 1 就能上 NPU。出任何问题都返回空集合。
+     */
+    fun dynamicBatchNames(file: File): Set<String> {
+        val names = LinkedHashSet<String>()
+        try {
+            RandomAccessFile(file, "r").use { raf ->
+                val r = R(raf)
+                val fileLen = raf.length()
+                var gStart = -1L
+                var gEnd = -1L
+                r.seek(0)
+                while (r.pos < fileLen) {
+                    val tag = r.varint()
+                    val field = (tag ushr 3).toInt()
+                    val wt = (tag and 7).toInt()
+                    if (field == 7 && wt == 2) {
+                        val len = r.varint()
+                        gStart = r.pos
+                        gEnd = r.pos + len
+                        r.seek(gEnd)
+                    } else {
+                        r.skip(wt)
+                    }
+                }
+                if (gStart < 0) return emptySet()
+                r.seek(gStart)
+                while (r.pos < gEnd) {
+                    val tag = r.varint()
+                    val field = (tag ushr 3).toInt()
+                    val wt = (tag and 7).toInt()
+                    if ((field == 11 || field == 12) && wt == 2) {
+                        val len = r.varint()
+                        val s = r.pos
+                        val e = r.pos + len
+                        firstDimName(r, s, e)?.let { names.add(it) }
+                        r.seek(e)
+                    } else {
+                        r.skip(wt)
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return names
     }
 
     private fun readIfMatrix(raf: RandomAccessFile, r: R, tStart: Long, tEnd: Long, rows: Long, cols: Long): Tensor? {
