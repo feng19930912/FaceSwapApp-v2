@@ -49,6 +49,12 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+    // NPU 的驱动库必须以独立文件形式安装到手机上才能被加载
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
 }
 
 dependencies {
@@ -58,5 +64,6 @@ dependencies {
     implementation("com.google.android.material:material:1.11.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.7.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.17.1")
+    // 换成带高通 NPU（QNN）支持的版本；它同样包含普通 CPU 推理，原有功能不变
+    implementation("com.microsoft.onnxruntime:onnxruntime-android-qnn:1.24.1")
 }
