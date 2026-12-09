@@ -11,6 +11,10 @@
         android:label="本地AI换脸"
         android:supportsRtl="true"
         android:theme="@style/Theme.MaterialComponents.DayNight.DarkActionBar">
+        <!-- Android 12+ 上，应用要显式声明才能使用高通 NPU 的系统库 -->
+        <uses-native-library
+            android:name="libcdsprpc.so"
+            android:required="false" />
         <activity
             android:name=".MainActivity"
             android:exported="true">
