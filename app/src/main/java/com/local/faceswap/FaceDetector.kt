@@ -11,7 +11,7 @@ import kotlin.math.sqrt
 
 /** SCRFD（insightface det_10g）人脸检测，输出框和 5 点关键点。 */
 class FaceDetector(private val env: OrtEnvironment, modelPath: String) {
-    private val session = env.createSession(modelPath, Ort.options())
+    private val session = Ort.session(env, modelPath)
     private val inputName = session.inputNames.first()
     private val fullSize = 640
     private val roiSize = 320

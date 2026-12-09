@@ -117,6 +117,13 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
+        // 高通 NPU 需要：驱动库目录、编译缓存目录（必须在任何模型加载之前设置）
+        try {
+            android.system.Os.setenv("ADSP_LIBRARY_PATH", applicationInfo.nativeLibraryDir, true)
+        } catch (_: Throwable) {
+        }
+        Ort.cacheDir = java.io.File(filesDir, "qnn_cache").apply { mkdirs() }
+
         tvStatus = findViewById(R.id.tvStatus)
         ivSource = findViewById(R.id.ivSourcePreview)
         ivResult = findViewById(R.id.ivResultPreview)
@@ -195,14 +202,15 @@ class MainActivity : AppCompatActivity() {
                     currentSpec = preferred
                     val models = ModelStore.prepare(applicationContext, preferred)
                     modelName = models.swapperName
-                    // 强制关闭 NNAPI，纯 CPU 多线程加速（避开 NPU 算子不兼容导致的 12 秒卡死）
+                    // NNAPI 已弃用（实测比 CPU 还慢）；改由 Ort.session 优先走高通 NPU，失败退回 CPU
+                    Ort.report.clear()
                     FaceSwapEngine(models, useNnapi = false)
                 }
                 engine = eng
                 refreshModelSpinner()
                 btnStart.isEnabled = true
                 val parserText = if (eng.hasParser) "嘴内保留：已启用" else "嘴内保留：未启用（没导入 bisenet 模型）"
-                tvStatus.text = "就绪（换脸模型：$modelName，纯 CPU 多线程加速已启用，$parserText）。先选人脸照片，再选目标照片或视频。"
+                tvStatus.text = "就绪（换脸模型：$modelName，$parserText）。先选人脸照片，再选目标照片或视频。\n模型运行位置：\n${Ort.report.joinToString("\n")}"
             } catch (e: ModelStore.MissingModelsException) {
                 val missingList = e.missing.joinToString("\n") { spec ->
                     "· ${spec.name}（${spec.label}，约 ${spec.sizeHintMb}MB 以上）"
@@ -232,8 +240,8 @@ class MainActivity : AppCompatActivity() {
         val cases = listOf(
             Case("CPU 6线程（现在用的线程数）", false, 6, false),
             // NNAPI 实测比 CPU 慢很多倍，不再测；改测高通 NPU（QNN）
-            Case("高通 NPU（QNN，首次加载要编译，可能几十秒到几分钟）", false, 6, false, true),
-            Case("高通 NPU 第二次加载（看有没有缓存）", false, 6, false, true)
+            Case("高通 NPU 第一次（要编译并存缓存）", false, 6, false, true),
+            Case("高通 NPU 第二次（读缓存，应该快很多）", false, 6, false, true)
         )
         try {
             // NPU 的 DSP 端驱动要去这个目录找

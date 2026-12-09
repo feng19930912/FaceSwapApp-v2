@@ -15,7 +15,7 @@ import kotlin.math.exp
  */
 class FaceParser(private val env: OrtEnvironment, modelPath: String) {
     // 线程少一点，免得和换脸推理抢 CPU
-    private val session = env.createSession(modelPath, Ort.options(false, 3))
+    private val session = Ort.session(env, modelPath, 3)
     private val inputName = session.inputNames.first()
     private val size = 512
     private val outSize = 256

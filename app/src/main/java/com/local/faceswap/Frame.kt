@@ -61,4 +61,51 @@ object Ort {
             }
         }
     }
+
+    /** 手机上放“NPU 编译缓存”的目录（由 MainActivity 启动时设置）。 */
+    @Volatile
+    var cacheDir: java.io.File? = null
+
+    /** 总开关：true 时所有模型优先用高通 NPU，失败自动退回 CPU。 */
+    @Volatile
+    var npuEnabled: Boolean = true
+
+    /** 每个模型实际跑在哪（NPU / CPU），给界面显示用。 */
+    val report: MutableList<String> = java.util.Collections.synchronizedList(ArrayList<String>())
+
+    /** 只用 NPU 建会话，失败直接抛异常（测速用）。第一次会编译并把结果存到缓存，之后直接读缓存。 */
+    fun npuSession(env: ai.onnxruntime.OrtEnvironment, model: java.io.File, threads: Int = 6): OrtSession {
+        val dir = cacheDir ?: model.parentFile
+        val tag = "${model.nameWithoutExtension}_${model.length()}_${model.lastModified() / 1000}"
+        val ctx = java.io.File(dir, "$tag.ctx.onnx")
+        if (ctx.isFile) {
+            try {
+                return env.createSession(ctx.absolutePath, options(false, threads, false, true))
+            } catch (e: Throwable) {
+                // 缓存坏了：删掉重新编译
+                ctx.delete()
+            }
+        }
+        val opts = options(false, threads, false, true)
+        opts.addConfigEntry("ep.context_enable", "1")
+        opts.addConfigEntry("ep.context_embed_mode", "0")
+        opts.addConfigEntry("ep.context_file_path", ctx.absolutePath)
+        return env.createSession(model.absolutePath, opts)
+    }
+
+    /** 正常使用：优先 NPU，不行就退回 CPU，并记录结果。 */
+    fun session(env: ai.onnxruntime.OrtEnvironment, modelPath: String, threads: Int = 6): OrtSession {
+        val f = java.io.File(modelPath)
+        if (npuEnabled) {
+            try {
+                val s = npuSession(env, f, threads)
+                report.add("${f.name}：NPU")
+                return s
+            } catch (e: Throwable) {
+                report.add("${f.name}：NPU 失败，改用 CPU（${e.javaClass.simpleName}: ${e.message?.take(80)}）")
+            }
+        }
+        if (npuEnabled.not()) report.add("${f.name}：CPU")
+        return env.createSession(modelPath, options(false, threads))
+    }
 }

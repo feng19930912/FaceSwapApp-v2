@@ -15,7 +15,7 @@ import kotlin.math.sqrt
  * 输入 CHW、/255；输出 68 点（64x64 热图坐标）和热图。再取两眼中心、鼻尖、两嘴角还原成 5 点。
  */
 class FaceLandmarker(private val env: OrtEnvironment, modelPath: String) {
-    private val session = env.createSession(modelPath, Ort.options())
+    private val session = Ort.session(env, modelPath)
     private val inputName = session.inputNames.first()
     private val size = 256
 

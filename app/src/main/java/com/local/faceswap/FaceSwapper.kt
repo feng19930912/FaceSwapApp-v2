@@ -15,7 +15,7 @@ class FaceSwapper(
     useNnapi: Boolean = false,
     private val spec: SwapModelSpec = SwapModels.DEFAULT
 ) {
-    private val session = env.createSession(modelPath, Ort.options(useNnapi))
+    private val session = Ort.session(env, modelPath)
 
     // 对齐时各关键点的权重：左眼、右眼、鼻尖、左嘴角、右嘴角。
     // 嘴角会随表情、说话、嘴里有东西而移动，权重调低，裁剪就不会跟着嘴角晃。

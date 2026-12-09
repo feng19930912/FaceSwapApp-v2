@@ -10,7 +10,7 @@ import kotlin.math.sqrt
  * 先用 w600k_r50 算出身份向量，再过这个 21MB 的小模型转成 SimSwap 能用的向量。
  */
 class EmbeddingConverter(private val env: OrtEnvironment, modelPath: String) {
-    private val session = env.createSession(modelPath, Ort.options(false, 2))
+    private val session = Ort.session(env, modelPath, 2)
     private val inputName = session.inputNames.first()
 
     /** raw：w600k_r50 输出的原始（没做归一化的）512 维向量。返回 L2 归一化后的转换结果。 */

@@ -12,7 +12,7 @@ import kotlin.math.exp
  * 做法与 FaceFusion 一致：输入 NHWC、BGR、/255；输出做 sigma=5 的高斯模糊，再把 0.5~1 拉伸到 0~1。
  */
 class FaceOccluder(private val env: OrtEnvironment, modelPath: String) {
-    private val session = env.createSession(modelPath, Ort.options())
+    private val session = Ort.session(env, modelPath)
     private val inputName = session.inputNames.first()
     private val size = 256
 

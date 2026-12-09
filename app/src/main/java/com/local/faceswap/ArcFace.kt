@@ -7,7 +7,7 @@ import kotlin.math.sqrt
 
 /** ArcFace（w600k_r50）：把一张人脸变成 512 维身份向量，换脸模型靠它知道“要换成谁”。 */
 class ArcFace(private val env: OrtEnvironment, modelPath: String) {
-    private val session = env.createSession(modelPath, Ort.options())
+    private val session = Ort.session(env, modelPath)
     private val inputName = session.inputNames.first()
     private val size = 112
 
