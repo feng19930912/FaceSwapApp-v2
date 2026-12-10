@@ -29,6 +29,13 @@ data class PreparedFaceCache(
 data class VideoSourceFile(val file: File, val sha256: String, val cacheDirectory: File)
 data class SwapFaceOutput(val swapped: FloatArray, val cache: PreparedFaceCache)
 
+/** Per-track temporal state used while replaying cached frames for a new identity. */
+class PreparedSwapTrackState {
+    val previousCrops: MutableList<FloatArray?> = mutableListOf()
+    val previousKps: MutableList<FloatArray?> = mutableListOf()
+    val framesSinceSwap: MutableList<Int> = mutableListOf()
+}
+
 /** 缓存键包含所有会改变逐帧预处理结果的设置；身份照片不属于缓存键。 */
 data class VideoCacheDescriptor(
     val sourceHash: String,
