@@ -143,9 +143,10 @@ class FaceSwapEngine(models: ModelStore.Models, useNnapi: Boolean = false) {
 
         val prev = tracker.prevKps
         if (faces.isEmpty()) {
-            if (prev != null && tracker.miss < 6) {
+            if (prev != null && tracker.miss < 10) {
                 tracker.miss++
-                val g = tracker.gate * 0.75f
+                // 检测短暂丢失（低头、抬头、头发挡住）时先原样保持，别一丢就淡出，淡出又淡入就是“闪”
+                val g = tracker.gate * (if (tracker.miss <= 2) 0.97f else 0.85f)
                 tracker.gate = g
                 if (g > 0.02f) {
                     val held = DetectedFace(0f, 0f, 0f, 0f, tracker.prevScore, prev)
@@ -174,7 +175,8 @@ class FaceSwapEngine(models: ModelStore.Models, useNnapi: Boolean = false) {
         val usePrevCrop = temporalSmooth && continuous
         val raw = gateOf(tf)
         // 下降时每帧最多降 0.25（避免嘴角/检测瞬时抖动让脸一下子消失），上升时按一半的比例靠近
-        val g = if (raw < tracker.gate) max(raw, tracker.gate - 0.25f) else tracker.gate + (raw - tracker.gate) * 0.5f
+        // 上升时更快（0.7），下降时每帧最多降 0.2：慢降快升，避免来回忽明忽暗
+        val g = if (raw < tracker.gate) max(raw, tracker.gate - 0.20f) else tracker.gate + (raw - tracker.gate) * 0.7f
         tracker.gate = g
         tracker.prevKps = kps
         tracker.prevScore = chosen.score
@@ -189,7 +191,7 @@ class FaceSwapEngine(models: ModelStore.Models, useNnapi: Boolean = false) {
                 abs(yaw - tracker.cropYaw) < 0.15f && abs(pitch - tracker.cropPitch) < 0.10f
             ) cached else null
             val result = swapper.swapFace(
-                frame, out, tf, source.embedding, faces.filter { it !== chosen }, g,
+                frame, out, tf, source.embedding, realOthers(faces, chosen), g,
                 if (usePrevCrop) cached else null, 0.85f, reuse
             )
             if (reuse != null) {
@@ -208,17 +210,31 @@ class FaceSwapEngine(models: ModelStore.Models, useNnapi: Boolean = false) {
 
     private fun detectForVideo(frame: Frame, tr: VideoTracker, allFaces: Boolean): List<DetectedFace> {
         val pk = tr.prevKps
+        // 已经在跟踪这张脸时，检测门槛放低：侧脸、抬头、低头时检测分数会掉，门槛 0.5 会一下子丢脸
+        val thr = if (pk != null && !allFaces) 0.3f else 0.5f
         if (!allFaces && pk != null && tr.miss == 0 && detector.roiOk && tr.sinceFull < fullDetectEvery - 1) {
             val c = FacePose.center(pk)
             val side = (7f * FacePose.eyeDist(pk)).coerceIn(128f, min(frame.width, frame.height).toFloat())
-            val r = detector.detectRoi(frame, c[0], c[1], side)
+            val r = detector.detectRoi(frame, c[0], c[1], side, thr)
             if (r != null && r.isNotEmpty()) {
                 tr.sinceFull++
                 return r.sortedByDescending { it.area }
             }
         }
         tr.sinceFull = 0
-        return detector.detect(frame).sortedByDescending { it.area }
+        var found = detector.detect(frame, thr).sortedByDescending { it.area }
+        // 还是没找到：再用更低的门槛试一次（分数太低的结果换脸力度会被自动压低，不会乱换）
+        if (found.isEmpty() && pk != null && !allFaces) found = detector.detect(frame, 0.2f).sortedByDescending { it.area }
+        return found
+    }
+
+    /** 参与“划分地盘”的其他人脸：只要可信的、而且不是压在本人脸上的假检测，否则会在换脸上挖出原脸的洞。 */
+    private fun realOthers(faces: List<DetectedFace>, chosen: DetectedFace): List<DetectedFace> {
+        val c = FacePose.center(chosen.kps)
+        val r = max(FacePose.radius(chosen.kps), 1f)
+        return faces.filter {
+            it !== chosen && it.score >= 0.5f && dist(FacePose.center(it.kps), c) > 0.9f * r
+        }
     }
 
     private fun gateOf(f: DetectedFace): Float = FacePose.quality(f.kps, f.score, strictMode)
@@ -254,7 +270,15 @@ class FaceSwapEngine(models: ModelStore.Models, useNnapi: Boolean = false) {
         val prev = tr.prevKps ?: return Pair(faces[0], false)
         val pc = FacePose.center(prev)
         val pr = max(FacePose.radius(prev), 1f)
-        val chosen = faces.minByOrNull { face -> dist(FacePose.center(face.kps), pc) } ?: faces[0]
+        // 门槛放低后会多出一些“假脸”（耳朵、嘴、半张脸）：优先在可信的脸里选，并排除大小差太多的
+        val prevEye = FacePose.eyeDist(prev)
+        val good = faces.filter { it.score >= 0.5f }
+        val pool = if (good.isNotEmpty()) good else faces
+        val sized = pool.filter {
+            val e = FacePose.eyeDist(it.kps)
+            e > prevEye * 0.4f && e < prevEye * 2.5f
+        }.ifEmpty { pool }
+        val chosen = sized.minByOrNull { face -> dist(FacePose.center(face.kps), pc) } ?: faces[0]
         val position = dist(FacePose.center(chosen.kps), pc) / pr
         return Pair(chosen, position < 2.5f)
     }
