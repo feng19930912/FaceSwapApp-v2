@@ -39,6 +39,7 @@ class MainActivity : AppCompatActivity() {
     private var busy = false
     private var cancelToken: CancelToken? = null
     private var lastVideoUri: Uri? = null
+    private var preparedVideoSource: VideoSourceFile? = null
 
     private lateinit var tvStatus: TextView
     private lateinit var ivSource: ImageView
@@ -92,6 +93,7 @@ class MainActivity : AppCompatActivity() {
                 val bmp = withContext(Dispatchers.IO) { ImageIO.load(this@MainActivity, uri, maxSide = 1024) }
                 targetImage = bmp
                 targetVideo = null
+                preparedVideoSource = null
                 btnPlay.visibility = View.GONE
                 ivResult.setImageBitmap(bmp)
                 tvStatus.text = "目标照片已加载（${bmp.width}x${bmp.height}）。点“开始换脸”。"
@@ -106,10 +108,22 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             targetVideo = uri
             targetImage = null
+            preparedVideoSource = null
             btnPlay.visibility = View.GONE
-            val frame = withContext(Dispatchers.IO) { ImageIO.videoFirstFrame(this@MainActivity, uri) }
-            if (frame != null) ivResult.setImageBitmap(frame) else ivResult.setImageDrawable(null)
-            tvStatus.text = "目标视频已选择。点“开始换脸”。"
+            try {
+                tvStatus.text = "正在准备视频文件（首次复制，之后可复用分析缓存）…"
+                val prepared = withContext(Dispatchers.IO) {
+                    VideoSwapCacheStore.prepareSource(applicationContext, uri)
+                }
+                preparedVideoSource = prepared
+                val frame = withContext(Dispatchers.IO) { ImageIO.videoFirstFrame(this@MainActivity, uri) }
+                if (frame != null) ivResult.setImageBitmap(frame) else ivResult.setImageDrawable(null)
+                val hasCache = java.io.File(prepared.cacheDirectory, "analysis_v1.bin").isFile
+                tvStatus.text = if (hasCache) "目标视频已选择，发现历史分析缓存；开始时会校验视频、模型与参数，匹配后走极速二次换脸。" else
+                    "目标视频已选择。首次换脸会建立分析缓存，之后更换人物可复用。"
+            } catch (e: Throwable) {
+                tvStatus.text = "准备视频文件失败：${e.message}"
+            }
         }
     }
 
@@ -192,6 +206,8 @@ class MainActivity : AppCompatActivity() {
                 val spec = installed.getOrNull(position) ?: return
                 if (spec.id == currentSpec.id || busy) return
                 getSharedPreferences("faceswap", Context.MODE_PRIVATE).edit().putString("swap_model", spec.id).apply()
+                // 换脸模型不同，身份向量归一化/转换方式可能不同，必须用当前模型重新提取。
+                sourceIdentity = null
                 loadEngine()
             }
 
@@ -312,6 +328,11 @@ class MainActivity : AppCompatActivity() {
         val sourcePhotos = sources
         val image = targetImage
         val video = targetVideo
+        val localVideo = preparedVideoSource
+        if (video != null && (localVideo == null || !localVideo.file.isFile)) {
+            Toast.makeText(this, "视频本地副本尚未准备好，请重新选择视频", Toast.LENGTH_LONG).show()
+            return
+        }
         val token = CancelToken()
         cancelToken = token
 
@@ -320,12 +341,11 @@ class MainActivity : AppCompatActivity() {
         eng.setOcclusion(true)
         eng.strictMode = false
         eng.preciseLandmarks = true
-        // 拉大关键点精细计算间隔，降低 CPU 负载
+        // 正脸稳定时适度复用；侧脸、低头、快速转头由引擎自动改为逐帧精修和推理。
         eng.refineEvery = 8
         eng.adaptiveRefine = true
         eng.fullDetectEvery = 10
         eng.temporalSmooth = true
-        // 每 2 帧推理一次，中间帧智能复用（防闪烁且速度翻倍）
         eng.swapEvery = 2
 
         btnStart.isEnabled = false
@@ -343,14 +363,20 @@ class MainActivity : AppCompatActivity() {
                 sourceIdentity = identity
 
                 if (video != null) {
+                    var reusedAnalysisCache = false
                     val outputFile = withContext(Dispatchers.Default) {
-                        VideoSwapProcessor.process(applicationContext, video, eng, identity, forceAllFaces, forceFpsCap, token) { progress ->
+                        VideoSwapProcessor.process(
+                            applicationContext, localVideo!!.file, localVideo.sha256, localVideo.cacheDirectory,
+                            eng, identity, forceAllFaces, forceFpsCap, token
+                        ) { progress ->
+                            reusedAnalysisCache = progress.cacheReused
                             runOnUiThread {
                                 val timing = eng.timingSummary()
                                 val eta = if (progress.etaSeconds < 0) "计算中" else {
                                     "${progress.etaSeconds / 60}分${progress.etaSeconds % 60}秒"
                                 }
-                                tvStatus.text = "视频换脸中 ${progress.percent}%（已处理 ${progress.frames} 帧，预计还需 $eta）\n" +
+                                val cacheLabel = if (progress.cacheReused) "二次换脸：正在复用视频分析缓存" else "首次分析：正在建立视频缓存"
+                                tvStatus.text = "$cacheLabel\n视频换脸中 ${progress.percent}%（已处理 ${progress.frames} 帧，预计还需 $eta）\n" +
                                     "${thermalText()}\n$timing\n请保持前台。"
                             }
                         }
@@ -360,7 +386,9 @@ class MainActivity : AppCompatActivity() {
                     lastVideoUri = saved
                     btnPlay.visibility = View.VISIBLE
                     val seconds = (SystemClock.elapsedRealtime() - startTime) / 1000
-                    tvStatus.text = "视频完成：用时 ${seconds / 60} 分 ${seconds % 60} 秒；模型 $modelName。\n已保存到相册 Movies/FaceSwap。\n${eng.timingSummary()}"
+                    tvStatus.text = "视频完成：用时 ${seconds / 60} 分 ${seconds % 60} 秒；模型 $modelName。\n" +
+                        (if (reusedAnalysisCache) "本次已复用逐帧分析缓存。\n" else "本次已建立逐帧分析缓存，下次换人可复用。\n") +
+                        "已保存到相册 Movies/FaceSwap。\n${eng.timingSummary()}"
                 } else if (image != null) {
                     val result = withContext(Dispatchers.Default) {
                         withContext(Dispatchers.Main) { tvStatus.text = "正在换脸…" }

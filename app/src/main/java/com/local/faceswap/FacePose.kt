@@ -49,8 +49,8 @@ object FacePose {
     /** 脸的大致半径（用来给多张脸划分“各自的地盘”）。 */
     fun radius(k: FloatArray): Float = 1.5f * eyeDist(k)
 
-    /** 返回 |偏航比|：鼻尖在已转正（眼线水平）坐标系下相对眼中点的横向偏移 / 眼距。 */
-    fun yawAbs(k: FloatArray): Float {
+    /** 返回有符号偏航比：鼻尖在已转正（眼线水平）坐标系下相对眼中点的横向偏移 / 眼距。 */
+    fun yawSigned(k: FloatArray): Float {
         val ed = eyeDist(k)
         if (ed < 1e-3f) return 9f
         val ux = (k[2] - k[0]) / ed
@@ -59,11 +59,13 @@ object FacePose {
         val my = (k[1] + k[3]) / 2f
         val rx = k[4] - mx
         val ry = k[5] - my
-        return abs((rx * ux + ry * uy) / ed)
+        return (rx * ux + ry * uy) / ed
     }
 
-    /** 俯仰偏离正脸的程度（0 = 正脸）。 */
-    fun pitchDeviation(k: FloatArray): Float {
+    fun yawAbs(k: FloatArray): Float = abs(yawSigned(k))
+
+    /** 有符号俯仰估计；正负号只用于参考照片分组，不作为质量门控。 */
+    fun pitchSigned(k: FloatArray): Float {
         val ed = eyeDist(k)
         if (ed < 1e-3f) return 9f
         val ux = (k[2] - k[0]) / ed
@@ -77,8 +79,11 @@ object FacePose {
         val mouthY = (k[7] + k[9]) / 2f
         val mouth = ((mouthX - mx) * vx + (mouthY - my) * vy) / ed
         if (mouth < 1e-3f) return 9f
-        return abs(nose / mouth - PITCH_NORMAL)
+        return nose / mouth - PITCH_NORMAL
     }
+
+    /** 俯仰偏离正脸的程度（0 = 正脸）。 */
+    fun pitchDeviation(k: FloatArray): Float = abs(pitchSigned(k))
 
     /** 够不够“正”，能拿来做身份比对（侧脸的特征向量不可靠）。 */
     fun frontal(k: FloatArray): Boolean = yawAbs(k) < 0.6f

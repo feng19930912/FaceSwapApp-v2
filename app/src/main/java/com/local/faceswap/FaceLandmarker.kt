@@ -67,19 +67,22 @@ class FaceLandmarker(private val env: OrtEnvironment, modelPath: String) {
             val lm = landmarks ?: return null
             val hm = heat ?: return null
 
-            // 置信度：每个点热图最大值的平均，[0, 0.9] 映射到 [0, 1]
+            // 逐点提取热图置信度。侧脸时远侧眼睛/轮廓点可能不可见，不能让少数低置信点拖垮整张脸。
             val per = hm.size / 68
-            var sum = 0f
+            val pointConfidence = FloatArray(68)
             for (p in 0 until 68) {
                 var mx = 0f
                 for (j in 0 until per) {
                     val v = hm[p * per + j]
                     if (v > mx) mx = v
                 }
-                sum += mx
+                pointConfidence[p] = (mx / 0.9f).coerceIn(0f, 1f)
             }
-            val score = (sum / 68f / 0.9f).coerceIn(0f, 1f)
-            if (score < 0.5f) return null
+            val sortedConfidence = pointConfidence.sortedDescending()
+            val visibleCount = if (FacePose.yawAbs(k) > 0.25f) 48 else 56
+            val score = sortedConfidence.take(visibleCount).average().toFloat()
+            val hardPose = FacePose.yawAbs(k) > 0.22f || FacePose.pitchDeviation(k) > 0.14f
+            if (score < (if (hardPose) 0.30f else 0.43f)) return null
 
             val cols = lm.size / 68
             val px = FloatArray(68)
@@ -91,16 +94,25 @@ class FaceLandmarker(private val env: OrtEnvironment, modelPath: String) {
                 py[p] = inv.y(u, v)
             }
             val out = FloatArray(10)
-            fun mean(from: Int, to: Int, xs: FloatArray): Float {
+            fun weightedMean(from: Int, to: Int, xs: FloatArray, fallback: Float): Float {
                 var acc = 0f
-                for (i in from until to) acc += xs[i]
-                return acc / (to - from)
+                var weight = 0f
+                for (i in from until to) {
+                    val w = pointConfidence[i].coerceAtLeast(0.02f)
+                    acc += xs[i] * w
+                    weight += w
+                }
+                return if (weight < 0.20f) fallback else acc / weight
             }
-            out[0] = mean(36, 42, px); out[1] = mean(36, 42, py)   // 画面左侧的眼睛
-            out[2] = mean(42, 48, px); out[3] = mean(42, 48, py)   // 画面右侧的眼睛
-            out[4] = px[30]; out[5] = py[30]                       // 鼻尖
-            out[6] = px[48]; out[7] = py[48]                       // 左嘴角
-            out[8] = px[54]; out[9] = py[54]                       // 右嘴角
+            // 被遮挡的远侧眼睛降低可信度，必要时退回 SCRFD 当前帧关键点，不沿用上一帧的偏移。
+            out[0] = weightedMean(36, 42, px, k[0]); out[1] = weightedMean(36, 42, py, k[1])
+            out[2] = weightedMean(42, 48, px, k[2]); out[3] = weightedMean(42, 48, py, k[3])
+            out[4] = if (pointConfidence[30] > 0.12f) px[30] else k[4]
+            out[5] = if (pointConfidence[30] > 0.12f) py[30] else k[5]
+            out[6] = if (pointConfidence[48] > 0.10f) px[48] else k[6]
+            out[7] = if (pointConfidence[48] > 0.10f) py[48] else k[7]
+            out[8] = if (pointConfidence[54] > 0.10f) px[54] else k[8]
+            out[9] = if (pointConfidence[54] > 0.10f) py[54] else k[9]
 
             // 防呆：精修结果和检测点的整体位置差得太远，说明这次输出不可信
             var dx = 0f
@@ -111,7 +123,7 @@ class FaceLandmarker(private val env: OrtEnvironment, modelPath: String) {
             }
             dx /= 5f
             dy /= 5f
-            if (sqrt(dx * dx + dy * dy) > 0.35f * m) return null
+            if (sqrt(dx * dx + dy * dy) > (if (hardPose) 0.48f else 0.35f) * m) return null
             for (v in out) if (v.isNaN()) return null
             return out
         } finally {

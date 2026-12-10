@@ -7,7 +7,6 @@ import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
-import android.net.Uri
 import android.os.SystemClock
 import java.io.File
 import java.nio.ByteBuffer
@@ -20,7 +19,7 @@ class CancelToken {
     var cancelled = false
 }
 
-class VideoProgress(val percent: Int, val frames: Int, val etaSeconds: Long)
+class VideoProgress(val percent: Int, val frames: Int, val etaSeconds: Long, val cacheReused: Boolean = false)
 
 object VideoSwapProcessor {
     private const val TIMEOUT_US = 10_000L
@@ -31,12 +30,34 @@ object VideoSwapProcessor {
 
     fun process(
         context: Context,
-        videoUri: Uri,
+        videoFile: File,
+        sourceHash: String,
+        cacheDirectory: File,
         engine: FaceSwapEngine,
         source: SourceIdentity,
         allFaces: Boolean,
         fpsCap: Int,
         cancel: CancelToken,
+        onProgress: (VideoProgress) -> Unit
+    ): File = try {
+        processInternal(context, videoFile, sourceHash, cacheDirectory, engine, source, allFaces, fpsCap, cancel, true, onProgress)
+    } catch (e: CacheMismatchException) {
+        // 缓存时间戳或记录异常时自动重建，绝不把错误帧数据贴到视频上。
+        VideoSwapCacheStore.invalidate(cacheDirectory)
+        processInternal(context, videoFile, sourceHash, cacheDirectory, engine, source, allFaces, fpsCap, cancel, false, onProgress)
+    }
+
+    private fun processInternal(
+        context: Context,
+        videoFile: File,
+        sourceHash: String,
+        cacheDirectory: File,
+        engine: FaceSwapEngine,
+        source: SourceIdentity,
+        allFaces: Boolean,
+        fpsCap: Int,
+        cancel: CancelToken,
+        allowCacheRead: Boolean,
         onProgress: (VideoProgress) -> Unit
     ): File {
         val extractor = MediaExtractor()
@@ -46,10 +67,12 @@ object VideoSwapProcessor {
         var muxer: MediaMuxer? = null
         var muxerStarted = false
         var success = false
+        var cacheReader: VideoSwapCacheStore.Reader? = null
+        var cacheWriter: VideoSwapCacheStore.Writer? = null
         val outFile = File(context.cacheDir, "swapped_${System.currentTimeMillis()}.mp4")
 
         try {
-            extractor.setDataSource(context, videoUri, null)
+            extractor.setDataSource(videoFile.absolutePath)
             var vTrack = -1
             var aTrack = -1
             for (i in 0 until extractor.trackCount) {
@@ -79,6 +102,21 @@ object VideoSwapProcessor {
             val scale = min(1f, MAX_LONG_SIDE.toFloat() / max(upW, upH))
             val outW = max(2, ((upW * scale).toInt() / 2) * 2)
             val outH = max(2, ((upH * scale).toInt() / 2) * 2)
+            val cacheDescriptor = VideoCacheDescriptor(
+                sourceHash = sourceHash,
+                modelSignature = engine.cacheSignature,
+                sourceWidth = srcW,
+                sourceHeight = srcH,
+                rotation = rotation,
+                outputWidth = outW,
+                outputHeight = outH,
+                outputFps = outFps,
+                fpsCap = fpsCap,
+                allFaces = allFaces
+            )
+            cacheReader = if (allowCacheRead) VideoSwapCacheStore.openReader(cacheDirectory, cacheDescriptor) else null
+            cacheWriter = if (cacheReader == null) VideoSwapCacheStore.createWriter(cacheDirectory, cacheDescriptor) else null
+            val cachedTrackState = PreparedSwapTrackState()
 
             vFormat.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
             val dec = MediaCodec.createDecoderByType(mime)
@@ -110,7 +148,7 @@ object VideoSwapProcessor {
 
             if (aTrack >= 0) {
                 val ae = MediaExtractor()
-                ae.setDataSource(context, videoUri, null)
+                ae.setDataSource(videoFile.absolutePath)
                 ae.selectTrack(aTrack)
                 audioExtractor = ae
             }
@@ -207,8 +245,15 @@ object VideoSwapProcessor {
                                 } finally {
                                     image.close()
                                 }
-                                val swapped = engine.swapVideoFrame(frame, source, allFaces, tracker)
-                                encodeFrame(swapped, pts)
+                                val framePixels = if (cacheReader != null) {
+                                    val prepared = cacheReader!!.readFrame(pts)
+                                    engine.swapPreparedVideoFrame(frame, source, prepared, cachedTrackState)
+                                } else {
+                                    val firstPass = engine.swapVideoFrameWithCache(frame, source, allFaces, tracker)
+                                    cacheWriter?.writeFrame(pts, firstPass.preparedFaces)
+                                    firstPass.pixels
+                                }
+                                encodeFrame(framePixels, pts)
                                 lastPts = pts
                                 processed++
 
@@ -219,7 +264,7 @@ object VideoSwapProcessor {
                                 val eta = if (ratio > 0.01) {
                                     (elapsed * (1 - ratio) / ratio).toLong()
                                 } else -1L
-                                onProgress(VideoProgress((ratio * 100).toInt(), processed, eta))
+                                onProgress(VideoProgress((ratio * 100).toInt(), processed, eta, cacheReader != null))
                             }
                         }
                     }
@@ -229,6 +274,7 @@ object VideoSwapProcessor {
             }
 
             if (processed == 0) throw IllegalStateException("没有读到可处理的视频画面")
+            cacheReader?.verifyFinished(processed)
 
             var inIdx = -1
             while (inIdx < 0) {
@@ -262,6 +308,11 @@ object VideoSwapProcessor {
             if (!muxerStarted) throw IllegalStateException("编码器没有输出任何数据")
             mux.stop()
             muxerStarted = false
+            try {
+                cacheWriter?.finish()
+            } catch (_: Throwable) {
+                cacheWriter?.abort()
+            }
             success = true
             return outFile
         } finally {
@@ -273,7 +324,11 @@ object VideoSwapProcessor {
             runCatching { muxer?.release() }
             runCatching { extractor.release() }
             runCatching { audioExtractor?.release() }
-            if (!success) outFile.delete()
+            runCatching { cacheReader?.close() }
+            if (!success) {
+                runCatching { cacheWriter?.abort() }
+                outFile.delete()
+            }
         }
     }
 
