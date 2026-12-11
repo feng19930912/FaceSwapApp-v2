@@ -7,6 +7,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.net.Uri
 import android.os.SystemClock
 import java.io.File
 import java.nio.ByteBuffer
@@ -19,7 +20,7 @@ class CancelToken {
     var cancelled = false
 }
 
-class VideoProgress(val percent: Int, val frames: Int, val etaSeconds: Long, val cacheReused: Boolean = false)
+class VideoProgress(val percent: Int, val frames: Int, val etaSeconds: Long)
 
 object VideoSwapProcessor {
     private const val TIMEOUT_US = 10_000L
@@ -28,36 +29,78 @@ object VideoSwapProcessor {
 
     private class YuvParams(val full: Boolean, val bt709: Boolean)
 
-    fun process(
-        context: Context,
-        videoFile: File,
-        sourceHash: String,
-        cacheDirectory: File,
-        engine: FaceSwapEngine,
-        source: SourceIdentity,
-        allFaces: Boolean,
-        fpsCap: Int,
-        cancel: CancelToken,
-        onProgress: (VideoProgress) -> Unit
-    ): File = try {
-        processInternal(context, videoFile, sourceHash, cacheDirectory, engine, source, allFaces, fpsCap, cancel, true, onProgress)
-    } catch (e: CacheMismatchException) {
-        // 缓存时间戳或记录异常时自动重建，绝不把错误帧数据贴到视频上。
-        VideoSwapCacheStore.invalidate(cacheDirectory)
-        processInternal(context, videoFile, sourceHash, cacheDirectory, engine, source, allFaces, fpsCap, cancel, false, onProgress)
+    /** 视频里扫出来的一个人：缩略图 + 身份向量 + 出现次数。 */
+    class PersonCandidate(val thumb: android.graphics.Bitmap, val embedding: FloatArray, val appearances: Int)
+
+    /** 在视频里均匀抽几帧，找出里面有几个不同的人（按身份向量聚类），给用户挑“要换的是谁”。 */
+    fun scanPeople(context: Context, uri: Uri, engine: FaceSwapEngine, samples: Int = 8): List<PersonCandidate> {
+        class Cluster(var sum: FloatArray, var count: Int, var thumb: android.graphics.Bitmap, var area: Float)
+        val clusters = ArrayList<Cluster>()
+        val r = android.media.MediaMetadataRetriever()
+        try {
+            r.setDataSource(context, uri)
+            val durMs = r.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            for (s in 0 until samples) {
+                val tUs = if (durMs <= 0L) 0L else durMs * 1000L * (2 * s + 1) / (2 * samples)
+                val raw = r.getFrameAtTime(tUs, android.media.MediaMetadataRetriever.OPTION_CLOSEST) ?: continue
+                val k = min(1f, 960f / max(raw.width, raw.height))
+                val bmp = if (k < 1f) android.graphics.Bitmap.createScaledBitmap(
+                    raw, (raw.width * k).toInt().coerceAtLeast(2), (raw.height * k).toInt().coerceAtLeast(2), true
+                ) else raw
+                for (c in engine.findFaces(bmp)) {
+                    var hit: Cluster? = null
+                    var hitSim = 0.40f
+                    for (cl in clusters) {
+                        var n = 0f
+                        for (v in cl.sum) n += v * v
+                        n = kotlin.math.sqrt(n)
+                        if (n < 1e-6f) continue
+                        var d = 0f
+                        for (i in c.embedding.indices) d += c.embedding[i] * cl.sum[i] / n
+                        if (d > hitSim) { hitSim = d; hit = cl }
+                    }
+                    val f = c.face
+                    val area = (f.x2 - f.x1) * (f.y2 - f.y1)
+                    val target = hit ?: Cluster(FloatArray(c.embedding.size), 0, bmp, 0f).also { clusters.add(it) }
+                    for (i in c.embedding.indices) target.sum[i] += c.embedding[i]
+                    target.count++
+                    if (area > target.area || target.count == 1) {
+                        val mx = (f.x2 - f.x1) * 0.4f
+                        val my = (f.y2 - f.y1) * 0.4f
+                        val x1 = (f.x1 - mx).toInt().coerceIn(0, bmp.width - 2)
+                        val y1 = (f.y1 - my).toInt().coerceIn(0, bmp.height - 2)
+                        val x2 = (f.x2 + mx).toInt().coerceIn(x1 + 1, bmp.width)
+                        val y2 = (f.y2 + my).toInt().coerceIn(y1 + 1, bmp.height)
+                        val crop = android.graphics.Bitmap.createBitmap(bmp, x1, y1, x2 - x1, y2 - y1)
+                        val th = 200f / max(crop.width, crop.height)
+                        target.thumb = android.graphics.Bitmap.createScaledBitmap(
+                            crop, (crop.width * th).toInt().coerceAtLeast(1), (crop.height * th).toInt().coerceAtLeast(1), true
+                        )
+                        target.area = area
+                    }
+                }
+            }
+        } finally {
+            runCatching { r.release() }
+        }
+        return clusters.sortedWith(compareByDescending<Cluster> { it.count }.thenByDescending { it.area }).take(6).map { cl ->
+            var n = 0f
+            for (v in cl.sum) n += v * v
+            n = kotlin.math.sqrt(n)
+            val e = FloatArray(cl.sum.size) { i -> if (n > 1e-6f) cl.sum[i] / n else 0f }
+            PersonCandidate(cl.thumb, e, cl.count)
+        }
     }
 
-    private fun processInternal(
+    fun process(
         context: Context,
-        videoFile: File,
-        sourceHash: String,
-        cacheDirectory: File,
+        videoUri: Uri,
         engine: FaceSwapEngine,
         source: SourceIdentity,
         allFaces: Boolean,
         fpsCap: Int,
         cancel: CancelToken,
-        allowCacheRead: Boolean,
+        lock: FloatArray? = null,
         onProgress: (VideoProgress) -> Unit
     ): File {
         val extractor = MediaExtractor()
@@ -67,12 +110,10 @@ object VideoSwapProcessor {
         var muxer: MediaMuxer? = null
         var muxerStarted = false
         var success = false
-        var cacheReader: VideoSwapCacheStore.Reader? = null
-        var cacheWriter: VideoSwapCacheStore.Writer? = null
         val outFile = File(context.cacheDir, "swapped_${System.currentTimeMillis()}.mp4")
 
         try {
-            extractor.setDataSource(videoFile.absolutePath)
+            extractor.setDataSource(context, videoUri, null)
             var vTrack = -1
             var aTrack = -1
             for (i in 0 until extractor.trackCount) {
@@ -102,21 +143,6 @@ object VideoSwapProcessor {
             val scale = min(1f, MAX_LONG_SIDE.toFloat() / max(upW, upH))
             val outW = max(2, ((upW * scale).toInt() / 2) * 2)
             val outH = max(2, ((upH * scale).toInt() / 2) * 2)
-            val cacheDescriptor = VideoCacheDescriptor(
-                sourceHash = sourceHash,
-                modelSignature = engine.cacheSignature,
-                sourceWidth = srcW,
-                sourceHeight = srcH,
-                rotation = rotation,
-                outputWidth = outW,
-                outputHeight = outH,
-                outputFps = outFps,
-                fpsCap = fpsCap,
-                allFaces = allFaces
-            )
-            cacheReader = if (allowCacheRead) VideoSwapCacheStore.openReader(cacheDirectory, cacheDescriptor) else null
-            cacheWriter = if (cacheReader == null) VideoSwapCacheStore.createWriter(cacheDirectory, cacheDescriptor) else null
-            val cachedTrackState = PreparedSwapTrackState()
 
             vFormat.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
             val dec = MediaCodec.createDecoderByType(mime)
@@ -148,7 +174,7 @@ object VideoSwapProcessor {
 
             if (aTrack >= 0) {
                 val ae = MediaExtractor()
-                ae.setDataSource(videoFile.absolutePath)
+                ae.setDataSource(context, videoUri, null)
                 ae.selectTrack(aTrack)
                 audioExtractor = ae
             }
@@ -199,7 +225,7 @@ object VideoSwapProcessor {
                 enc.queueInputBuffer(inIdx, 0, outW * outH * 3 / 2, ptsUs, 0)
             }
 
-            val tracker = VideoTracker()
+            val tracker = VideoTracker().also { it.lock = lock }
             val info = MediaCodec.BufferInfo()
             var inputDone = false
             var outputDone = false
@@ -245,15 +271,8 @@ object VideoSwapProcessor {
                                 } finally {
                                     image.close()
                                 }
-                                val framePixels = if (cacheReader != null) {
-                                    val prepared = cacheReader!!.readFrame(pts)
-                                    engine.swapPreparedVideoFrame(frame, source, prepared, cachedTrackState)
-                                } else {
-                                    val firstPass = engine.swapVideoFrameWithCache(frame, source, allFaces, tracker)
-                                    cacheWriter?.writeFrame(pts, firstPass.preparedFaces)
-                                    firstPass.pixels
-                                }
-                                encodeFrame(framePixels, pts)
+                                val swapped = engine.swapVideoFrame(frame, source, allFaces, tracker)
+                                encodeFrame(swapped, pts)
                                 lastPts = pts
                                 processed++
 
@@ -264,7 +283,7 @@ object VideoSwapProcessor {
                                 val eta = if (ratio > 0.01) {
                                     (elapsed * (1 - ratio) / ratio).toLong()
                                 } else -1L
-                                onProgress(VideoProgress((ratio * 100).toInt(), processed, eta, cacheReader != null))
+                                onProgress(VideoProgress((ratio * 100).toInt(), processed, eta))
                             }
                         }
                     }
@@ -274,7 +293,6 @@ object VideoSwapProcessor {
             }
 
             if (processed == 0) throw IllegalStateException("没有读到可处理的视频画面")
-            cacheReader?.verifyFinished(processed)
 
             var inIdx = -1
             while (inIdx < 0) {
@@ -308,11 +326,6 @@ object VideoSwapProcessor {
             if (!muxerStarted) throw IllegalStateException("编码器没有输出任何数据")
             mux.stop()
             muxerStarted = false
-            try {
-                cacheWriter?.finish()
-            } catch (_: Throwable) {
-                cacheWriter?.abort()
-            }
             success = true
             return outFile
         } finally {
@@ -324,11 +337,7 @@ object VideoSwapProcessor {
             runCatching { muxer?.release() }
             runCatching { extractor.release() }
             runCatching { audioExtractor?.release() }
-            runCatching { cacheReader?.close() }
-            if (!success) {
-                runCatching { cacheWriter?.abort() }
-                outFile.delete()
-            }
+            if (!success) outFile.delete()
         }
     }
 

@@ -7,7 +7,6 @@ import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 class FaceSwapper(
@@ -19,8 +18,15 @@ class FaceSwapper(
     private val session = Ort.session(env, modelPath)
 
     // 对齐时各关键点的权重：左眼、右眼、鼻尖、左嘴角、右嘴角。
-    // 嘴角会随表情、说话、嘴里有东西而移动，权重调低，裁剪就不会跟着嘴角晃。
-    private val ALIGN_WEIGHTS = floatArrayOf(1f, 1f, 1f, 0.4f, 0.4f)
+    // 正脸时嘴角会随表情、说话、嘴里有东西而移动，权重调低（0.4），裁剪就不会跟着嘴角晃；
+    // 低头/仰头时“眼到嘴”的距离被压缩，嘴角权重太低会让换上去的嘴落在真嘴旁边（出现两个嘴），
+    // 所以俯仰偏离越大，嘴角权重越往 1.0 提。
+    private fun alignmentWeights(kps: FloatArray): FloatArray {
+        val pd = FacePose.pitchDeviation(kps)
+        val t = if (pd.isFinite() && pd < 5f) ((pd - 0.08f) / 0.25f).coerceIn(0f, 1f) else 0f
+        val m = 0.4f + 0.6f * t
+        return floatArrayOf(1f, 1f, 1f, m, m)
+    }
 
     var warpNs = 0L
     var inferNs = 0L
@@ -45,8 +51,6 @@ class FaceSwapper(
     private val emap: FloatArray? = if (spec.kind == SwapKind.INSWAPPER) loadEmap(modelPath) else null
     private var lastSrcIn: FloatArray? = null
     private var lastSrcOut: FloatArray? = null
-    private var lastSourceVector: FloatArray? = null
-    private var cachedSourceTensor: OnnxTensor? = null
 
     init {
         val names = session.inputNames.toList()
@@ -88,29 +92,16 @@ class FaceSwapper(
         prevCrop: FloatArray? = null,
         blend: Float = 0.7f,
         reuse: FloatArray? = null
-    ): FloatArray = swapFaceWithCache(
-        frame, out, face, sourceEmbedding, others, gate, prevCrop, blend, reuse
-    ).swapped
-
-    /** 首次处理：完成推理的同时导出可持久化的“身份无关”数据，供二次换脸复用。 */
-    fun swapFaceWithCache(
-        frame: Frame,
-        out: IntArray,
-        face: DetectedFace,
-        sourceEmbedding: FloatArray,
-        others: List<DetectedFace> = emptyList(),
-        gate: Float = 1f,
-        prevCrop: FloatArray? = null,
-        blend: Float = 0.7f,
-        reuse: FloatArray? = null
-    ): SwapFaceOutput {
+    ): FloatArray {
         val t0 = System.nanoTime()
         val aff = Align.estimate(face.kps, spec.template, size, alignmentWeights(face.kps))
         val inv = aff.inverse()
         val crop = Align.warp(frame, inv, size)
-        val targetHwc = ByteArray(crop.size) { i -> crop[i].roundToInt().coerceIn(0, 255).toByte() }
-        val chw = preprocess(targetHwc)
-
+        val chw = when (spec.kind) {
+            SwapKind.INSWAPPER -> Align.toCHW01(crop, size)
+            SwapKind.SIMSWAP -> Align.toCHWMeanStd(crop, size, spec.mean, spec.std)
+            else -> Align.toCHW(crop, size)
+        }
         val oc = occluder
         val occCrop: FloatArray = if (occlusionEnabled && oc != null && size != 256) {
             Align.warp(frame, Align.estimate(face.kps, spec.template, 256, alignmentWeights(face.kps)).inverse(), 256)
@@ -120,13 +111,17 @@ class FaceSwapper(
             val rp = regionParser
             val regionFuture = if (rp != null) parserPool.submit(java.util.concurrent.Callable { rp.mask(occCrop) }) else null
             val mask = oc!!.mask(occCrop)
-            val region = try { regionFuture?.get() } catch (_: Exception) { null }
+            // 脸部区域遮罩：嘴里面（食物/牙齿/舌头）、眼镜、头发保留原图，两个遮罩取较小值
+            val region = try {
+                regionFuture?.get()
+            } catch (_: Exception) {
+                null
+            }
             if (region != null && region.size == mask.size) {
                 for (i in mask.indices) if (region[i] < mask[i]) mask[i] = region[i]
             }
             Pair(mask, System.nanoTime() - start)
         }
-
         var occFuture: java.util.concurrent.Future<Pair<FloatArray, Long>>? = null
         var occ: FloatArray? = null
         var occSeqNs = 0L
@@ -141,8 +136,47 @@ class FaceSwapper(
             }
         }
 
+        val swapped: FloatArray
         val t1 = System.nanoTime()
-        val swapped = if (reuse != null) reuse else runInference(sourceEmbedding, chw)
+        if (reuse != null) {
+            swapped = reuse
+        } else {
+            swapped = FloatArray(size * size * 3)
+            val targetTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(chw), longArrayOf(1, 3, size.toLong(), size.toLong()))
+            val sourceTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(sourceVector(sourceEmbedding)), longArrayOf(1, 512))
+            val result = session.run(mapOf(sourceName to sourceTensor, targetName to targetTensor))
+            try {
+                val tensor = result[0] as OnnxTensor
+                val fb = tensor.floatBuffer
+                val values = FloatArray(fb.remaining())
+                fb.get(values)
+                val plane = size * size
+                if (spec.kind == SwapKind.INSWAPPER || spec.kind == SwapKind.SIMSWAP) {
+                    // 输出范围 0..1（FaceFusion 的 SimSwap/InSwapper 都这样）
+                    // SimSwap 额外自动检测：若出现明显负值，说明是 [-1,1] 范围，换算回来
+                    var minV = Float.MAX_VALUE
+                    if (spec.kind == SwapKind.SIMSWAP) for (v in values) if (v < minV) minV = v
+                    val signed = spec.kind == SwapKind.SIMSWAP && minV < -0.2f
+                    if (signed) {
+                        for (i in 0 until plane) {
+                            for (c in 0..2) swapped[i * 3 + c] = (values[c * plane + i].coerceIn(-1f, 1f) + 1f) * 127.5f
+                        }
+                    } else {
+                        for (i in 0 until plane) {
+                            for (c in 0..2) swapped[i * 3 + c] = values[c * plane + i].coerceIn(0f, 1f) * 255f
+                        }
+                    }
+                } else {
+                    for (i in 0 until plane) {
+                        for (c in 0..2) swapped[i * 3 + c] = (values[c * plane + i].coerceIn(-1f, 1f) + 1f) * 127.5f
+                    }
+                }
+            } finally {
+                result.close()
+                sourceTensor.close()
+                targetTensor.close()
+            }
+        }
 
         if (occFuture != null) {
             try {
@@ -154,22 +188,11 @@ class FaceSwapper(
             }
         }
 
-        if (prevCrop != null && prevCrop.size == swapped.size) {
+        if (reuse == null && prevCrop != null && prevCrop.size == swapped.size) {
             val currentWeight = if (occlusionEnabled && occ != null) max(blend, 0.75f) else blend
             val previousWeight = 1f - currentWeight
             for (i in swapped.indices) swapped[i] = swapped[i] * currentWeight + prevCrop[i] * previousWeight
         }
-
-        val maskBytes = occ?.let { mask -> ByteArray(mask.size) { i -> (mask[i].coerceIn(0f, 1f) * 255f).roundToInt().toByte() } }
-        val cache = PreparedFaceCache(
-            size = size,
-            targetHwc = targetHwc,
-            affine = floatArrayOf(aff.a, aff.b, aff.tx, aff.ty),
-            occlusionMask = maskBytes,
-            selfKps = face.kps.copyOf(),
-            othersKps = others.map { it.kps.copyOf() },
-            gate = gate.coerceIn(0f, 1f)
-        )
 
         val t2 = System.nanoTime()
         pasteBack(frame, out, aff, inv, swapped, occ, face.kps, others, gate)
@@ -178,119 +201,7 @@ class FaceSwapper(
         inferNs += t2 - t1
         pasteNs += t3 - t2
         calls++
-        return SwapFaceOutput(swapped, cache)
-    }
-
-    /** 二次换脸：直接用缓存的人脸输入、对齐矩阵和遮挡蒙版，只重新运行身份条件换脸推理。 */
-    fun swapPreparedFace(
-        frame: Frame,
-        out: IntArray,
-        cache: PreparedFaceCache,
-        sourceEmbedding: FloatArray,
-        prevCrop: FloatArray? = null,
-        blend: Float = 0.85f,
-        reuse: FloatArray? = null
-    ): FloatArray {
-        require(cache.size == size) { "缓存的人脸尺寸与当前换脸模型不一致" }
-        val t0 = System.nanoTime()
-        val chw = if (reuse == null) preprocess(cache.targetHwc) else null
-        val t1 = System.nanoTime()
-        val swapped = reuse ?: runInference(sourceEmbedding, chw!!)
-        if (prevCrop != null && prevCrop.size == swapped.size) {
-            val currentWeight = if (occlusionEnabled && cache.occlusionMask != null) max(blend, 0.75f) else blend
-            val previousWeight = 1f - currentWeight
-            for (i in swapped.indices) swapped[i] = swapped[i] * currentWeight + prevCrop[i] * previousWeight
-        }
-        val occ = cache.occlusionMask?.let { bytes -> FloatArray(bytes.size) { i -> (bytes[i].toInt() and 0xFF) / 255f } }
-        val a = cache.affine
-        val aff = Affine(a[0], a[1], a[2], a[3])
-        val inv = aff.inverse()
-        val others = cache.othersKps.map { k -> DetectedFace(0f, 0f, 0f, 0f, 1f, k) }
-        val t2 = System.nanoTime()
-        pasteBack(frame, out, aff, inv, swapped, occ, cache.selfKps, others, cache.gate)
-        val t3 = System.nanoTime()
-        warpNs += t1 - t0
-        inferNs += t2 - t1
-        pasteNs += t3 - t2
-        calls++
         return swapped
-    }
-
-    private fun preprocess(hwc: ByteArray): FloatArray {
-        val plane = size * size
-        val out = FloatArray(3 * plane)
-        for (i in 0 until plane) {
-            for (c in 0..2) {
-                val pixel = (hwc[i * 3 + c].toInt() and 0xFF) / 255f
-                out[c * plane + i] = when (spec.kind) {
-                    SwapKind.INSWAPPER -> pixel
-                    SwapKind.SIMSWAP -> (pixel - spec.mean[c]) / spec.std[c]
-                    else -> (pixel * 255f - 127.5f) / 127.5f
-                }
-            }
-        }
-        return out
-    }
-
-    /** 同一身份/相邻姿态桶复用 source Tensor，避免每帧反复创建固定的 1x512 输入。 */
-    private fun sourceTensor(embedding: FloatArray): OnnxTensor {
-        val vector = sourceVector(embedding)
-        if (lastSourceVector === vector && cachedSourceTensor != null) return cachedSourceTensor!!
-        runCatching { cachedSourceTensor?.close() }
-        val tensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(vector), longArrayOf(1, 512))
-        lastSourceVector = vector
-        cachedSourceTensor = tensor
-        return tensor
-    }
-
-    private fun runInference(sourceEmbedding: FloatArray, chw: FloatArray): FloatArray {
-        val swapped = FloatArray(size * size * 3)
-        val targetTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(chw), longArrayOf(1, 3, size.toLong(), size.toLong()))
-        try {
-            val sourceTensor = sourceTensor(sourceEmbedding)
-            val result = session.run(mapOf(sourceName to sourceTensor, targetName to targetTensor))
-            try {
-                val tensor = result[0] as OnnxTensor
-                val fb = tensor.floatBuffer
-                val values = FloatArray(fb.remaining())
-                fb.get(values)
-                val plane = size * size
-                if (spec.kind == SwapKind.INSWAPPER || spec.kind == SwapKind.SIMSWAP) {
-                    var minV = Float.MAX_VALUE
-                    if (spec.kind == SwapKind.SIMSWAP) for (v in values) if (v < minV) minV = v
-                    val signed = spec.kind == SwapKind.SIMSWAP && minV < -0.2f
-                    if (signed) {
-                        for (i in 0 until plane) for (c in 0..2) {
-                            swapped[i * 3 + c] = (values[c * plane + i].coerceIn(-1f, 1f) + 1f) * 127.5f
-                        }
-                    } else {
-                        for (i in 0 until plane) for (c in 0..2) {
-                            swapped[i * 3 + c] = values[c * plane + i].coerceIn(0f, 1f) * 255f
-                        }
-                    }
-                } else {
-                    for (i in 0 until plane) for (c in 0..2) {
-                        swapped[i * 3 + c] = (values[c * plane + i].coerceIn(-1f, 1f) + 1f) * 127.5f
-                    }
-                }
-            } finally {
-                result.close()
-            }
-        } finally {
-            targetTensor.close()
-        }
-        return swapped
-    }
-
-    /** 侧脸时降低远侧眼睛权重；避免被遮住的眼睛把裁剪框拉偏。 */
-    private fun alignmentWeights(kps: FloatArray): FloatArray {
-        val weights = floatArrayOf(1f, 1f, 0.9f, 0.35f, 0.35f)
-        val yaw = FacePose.yawSigned(kps)
-        if (yaw.isFinite() && kotlin.math.abs(yaw) in 0.22f..1.5f) {
-            // 鼻尖偏向哪一侧，就优先使用对应侧的眼睛，远侧眼睛只作为弱约束。
-            if (yaw < 0f) weights[1] = 0.18f else weights[0] = 0.18f
-        }
-        return weights
     }
 
     private fun pasteBack(
@@ -406,8 +317,6 @@ class FaceSwapper(
     fun close() {
         occPool.shutdownNow()
         parserPool.shutdownNow()
-        runCatching { cachedSourceTensor?.close() }
-        cachedSourceTensor = null
         session.close()
     }
 }
