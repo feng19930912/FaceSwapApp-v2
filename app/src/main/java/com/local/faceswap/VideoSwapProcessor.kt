@@ -488,9 +488,12 @@ object VideoSwapProcessor {
             kv = floatArrayOf(0.4392f, -0.3678f, -0.0714f)
         }
 
+        // 每个工作线程同时负责一段 Y 行和对应的 UV 行：减少每帧任务数与两次线程池屏障。
         val futures = (0 until 4).map { worker ->
             val y0 = (worker * h) / 4
             val y1 = ((worker + 1) * h) / 4
+            val cy0 = (worker * (h / 2)) / 4
+            val cy1 = ((worker + 1) * (h / 2)) / 4
             conversionPool.submit {
                 for (y in y0 until y1) {
                     for (x in 0 until w) {
@@ -502,14 +505,6 @@ object VideoSwapProcessor {
                         yBuf.put(y * yRow + x, yv.toInt().coerceIn(16, 235).toByte())
                     }
                 }
-            }
-        }
-        futures.forEach { it.get() }
-
-        val chromaWorkers = (0 until 4).map { worker ->
-            val cy0 = (worker * (h / 2)) / 4
-            val cy1 = ((worker + 1) * (h / 2)) / 4
-            conversionPool.submit {
                 for (cy in cy0 until cy1) {
                     for (cx in 0 until w / 2) {
                         var r = 0
@@ -534,6 +529,6 @@ object VideoSwapProcessor {
                 }
             }
         }
-        chromaWorkers.forEach { it.get() }
+        futures.forEach { it.get() }
     }
 }

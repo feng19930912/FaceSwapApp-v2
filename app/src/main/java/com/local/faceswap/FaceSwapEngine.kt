@@ -221,7 +221,7 @@ class FaceSwapEngine(models: ModelStore.Models, useNnapi: Boolean = false) {
             val cached = tracker.prevCrop
             val reuse = if (swapEvery > 1 && continuous && cached != null &&
                 tracker.sinceSwap < swapEvery - 1 &&
-                motion < 0.04f &&
+                motion < 0.05f &&
                 abs(yaw - tracker.cropYaw) < 0.10f && abs(pitch - tracker.cropPitch) < 0.06f
             ) cached else null
             val blend = if (motion > 0.06f) 1f else 0.85f

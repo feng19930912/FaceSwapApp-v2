@@ -96,21 +96,35 @@ class FaceSwapper(
         val t0 = System.nanoTime()
         val aff = Align.estimate(face.kps, spec.template, size, alignmentWeights(face.kps))
         val inv = aff.inverse()
-        val crop = Align.warp(frame, inv, size)
-        val chw = when (spec.kind) {
-            SwapKind.INSWAPPER -> Align.toCHW01(crop, size)
-            SwapKind.SIMSWAP -> Align.toCHWMeanStd(crop, size, spec.mean, spec.std)
-            else -> Align.toCHW(crop, size)
-        }
         val oc = occluder
-        val occCrop: FloatArray = if (occlusionEnabled && oc != null && size != 256) {
-            Align.warp(frame, Align.estimate(face.kps, spec.template, 256, alignmentWeights(face.kps)).inverse(), 256)
-        } else crop
+        val needOcclusion = occlusionEnabled && oc != null
+
+        // 复用帧不再送入换脸网络，因此不必生成 128/256 输入张量，也不必做 CHW 转换。
+        // 但遮挡保护仍然需要当前帧的 256 裁剪图，不能跳过嘴部/食物遮罩。
+        val cropForSwap = if (reuse == null || (needOcclusion && size == 256)) {
+            Align.warp(frame, inv, size)
+        } else null
+        val chw = if (reuse == null) {
+            val crop = cropForSwap ?: Align.warp(frame, inv, size)
+            when (spec.kind) {
+                SwapKind.INSWAPPER -> Align.toCHW01(crop, size)
+                SwapKind.SIMSWAP -> Align.toCHWMeanStd(crop, size, spec.mean, spec.std)
+                else -> Align.toCHW(crop, size)
+            }
+        } else null
+        val occCrop: FloatArray? = if (needOcclusion) {
+            if (size == 256) {
+                cropForSwap ?: Align.warp(frame, inv, 256)
+            } else {
+                Align.warp(frame, Align.estimate(face.kps, spec.template, 256, alignmentWeights(face.kps)).inverse(), 256)
+            }
+        } else null
         val occTask = java.util.concurrent.Callable<Pair<FloatArray, Long>> {
             val start = System.nanoTime()
             val rp = regionParser
-            val regionFuture = if (rp != null) parserPool.submit(java.util.concurrent.Callable { rp.mask(occCrop) }) else null
-            val mask = oc!!.mask(occCrop)
+            val currentOccCrop = occCrop ?: throw IllegalStateException("遮挡裁剪图未生成")
+            val regionFuture = if (rp != null) parserPool.submit(java.util.concurrent.Callable { rp.mask(currentOccCrop) }) else null
+            val mask = oc!!.mask(currentOccCrop)
             // 脸部区域遮罩：嘴里面（食物/牙齿/舌头）、眼镜、头发保留原图，两个遮罩取较小值
             val region = try {
                 regionFuture?.get()
@@ -142,7 +156,8 @@ class FaceSwapper(
             swapped = reuse
         } else {
             swapped = FloatArray(size * size * 3)
-            val targetTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(chw), longArrayOf(1, 3, size.toLong(), size.toLong()))
+            val targetInput = chw ?: throw IllegalStateException("换脸输入张量未生成")
+            val targetTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(targetInput), longArrayOf(1, 3, size.toLong(), size.toLong()))
             val sourceTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(sourceVector(sourceEmbedding)), longArrayOf(1, 512))
             val result = session.run(mapOf(sourceName to sourceTensor, targetName to targetTensor))
             try {

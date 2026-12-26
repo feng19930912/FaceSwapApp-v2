@@ -56,7 +56,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnBench: Button
 
     private val forceAllFaces = false
-    private val forceFpsCap = 30
+    private val forceFpsCap = 24
 
     private val pickSources = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         if (uris.isEmpty()) return@registerForActivityResult
@@ -331,8 +331,8 @@ class MainActivity : AppCompatActivity() {
         eng.adaptiveRefine = true
         eng.fullDetectEvery = 10
         eng.temporalSmooth = true
-        // 每 2 帧推理一次，中间帧智能复用（防闪烁且速度翻倍）
-        eng.swapEvery = 2
+        // 姿态稳定时最多每 3 帧推理一次；复用帧仍重新计算遮挡遮罩和贴回位置
+        eng.swapEvery = 3
 
         btnStart.isEnabled = false
         btnStop.visibility = if (video != null) View.VISIBLE else View.GONE
